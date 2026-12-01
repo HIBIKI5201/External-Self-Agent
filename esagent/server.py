@@ -589,7 +589,8 @@ POST = _table({
     "/api/voice": Route(lambda body: voice.update(CFG, enabled=body.get("enabled"), volume=body.get("volume")), **_LOCAL),
     # Edge-independent local speech recognition (#341)
     "/api/speech": Route(lambda body: speech.update(CFG, backend=body.get("backend"),
-                                                    mode=body.get("mode"), use_gpu=body.get("use_gpu")), **_LOCAL),
+                                                    mode=body.get("mode"), use_gpu=body.get("use_gpu"),
+                                                    mic_name=body.get("mic_name")), **_LOCAL),
     "/api/feedback": Route(_feedback),
     "/api/listen/diag": Route(_listen_diag),
     "/api/listen/log": Route(_listen_log),

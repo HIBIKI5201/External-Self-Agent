@@ -51,6 +51,7 @@ SETTINGS = {
     "backend": "edge",   # "local" or "edge"
     "mode": "off",       # "off", "wake", "active"
     "use_gpu": True,
+    "mic_name": "",      # "" = Windows default (WAVE_MAPPER); else substring/exact winmm device name
 }
 
 # Common Whisper hallucinations on quiet/ambient Japanese audio
@@ -269,21 +270,47 @@ class _WAVEINCAPSW(ctypes.Structure):
     ]
 
 
-def default_mic_name():
-    """Name of the Windows default audio input device (best-effort)."""
+def list_mics():
+    """Return available Windows waveIn input devices as [{"id": int, "name": str}]."""
+    out = [{"id": -1, "name": "Windows 既定のマイク"}]
     if os.name != "nt":
-        return ""
+        return out
     try:
         winmm = ctypes.windll.winmm
-        caps = _WAVEINCAPSW()
-        # WAVE_MAPPER = -1 (0xFFFFFFFF)
-        if winmm.waveInGetDevCapsW(ctypes.c_uint32(0xFFFFFFFF), ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
-            return caps.szPname.strip()
-        if winmm.waveInGetDevCapsW(0, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
-            return caps.szPname.strip()
+        count = int(winmm.waveInGetNumDevs())
+        for idx in range(count):
+            caps = _WAVEINCAPSW()
+            if winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                name = caps.szPname.strip()
+                if name:
+                    out.append({"id": idx, "name": name})
     except Exception:
         pass
-    return ""
+    return out
+
+
+def resolve_mic(mic_name=""):
+    """Resolve a saved mic name to (device_id, display_name). Falls back to WAVE_MAPPER (-1)."""
+    want = str(mic_name or "").strip()
+    mics = list_mics()
+    if want:
+        for m in mics:
+            if m["id"] >= 0 and m["name"] == want:
+                return m["id"], m["name"]
+        for m in mics:
+            if m["id"] >= 0 and want.lower() in m["name"].lower():
+                return m["id"], m["name"]
+    # Device 0 is Windows default waveIn device when WAVE_MAPPER is used; show its name if available
+    for m in mics:
+        if m["id"] == 0:
+            return -1, f"既定（{m['name']}）"
+    return -1, "Windows 既定のマイク"
+
+
+def default_mic_name():
+    """Name of the Windows default audio input device (best-effort)."""
+    _, name = resolve_mic("")
+    return name
 
 
 class WinMMCapture:
@@ -294,8 +321,9 @@ class WinMMCapture:
     _CALLBACK_EVENT = 0x00050000
     _WHDR_DONE = 0x00000001
 
-    def __init__(self, num_buffers=6):
+    def __init__(self, num_buffers=6, device_id=-1):
         self.num_buffers = num_buffers
+        self.device_id = self._WAVE_MAPPER if device_id is None or int(device_id) < 0 else int(device_id)
         self._winmm = ctypes.windll.winmm
         self._k32 = ctypes.windll.kernel32
         self._hwi = ctypes.c_void_p()
@@ -320,7 +348,7 @@ class WinMMCapture:
         )
         res = self._winmm.waveInOpen(
             ctypes.byref(self._hwi),
-            ctypes.c_uint32(self._WAVE_MAPPER),
+            ctypes.c_uint32(self.device_id),
             ctypes.byref(fmt),
             ctypes.c_void_p(self._event),
             0,
@@ -646,6 +674,7 @@ def status(cfg=None):
         "engine": _state["engine"],
         "device": _state["device"],
         "mic": _state["mic"],
+        "mics": list_mics(),
         "error": _state["error"],
         "status_line": _state["status_line"],
         "last_text": _state["last_text"],
@@ -679,23 +708,28 @@ def configure(cfg, on_transcript=None, on_event=None):
         _hooks["on_event"] = on_event
 
 
-def update(cfg, backend=None, mode=None, use_gpu=None):
+def update(cfg, backend=None, mode=None, use_gpu=None, mic_name=None):
     global _cfg_ref
     _cfg_ref = cfg
     s = settings()
     prev_gpu = s["use_gpu"]
+    prev_mic = s["mic_name"]
     if backend in ("local", "edge"):
         s["backend"] = backend
     if mode in ("off", "wake", "active"):
         s["mode"] = mode
     if use_gpu is not None:
         s["use_gpu"] = bool(use_gpu)
+    if mic_name is not None:
+        s["mic_name"] = str(mic_name).strip()
     db.set_setting("speech", json.dumps(s))
 
     if use_gpu is not None and s["use_gpu"] != prev_gpu:
         stop_engine()
 
     if s["backend"] == "local" and s["mode"] in ("wake", "active"):
+        if mic_name is not None and s["mic_name"] != prev_mic:
+            stop_worker()  # reopen capture stream on the newly selected microphone
         _state["error"] = ""
         _state["pending_wake"] = False
         _set_line("「Es」待機中…" if s["mode"] == "wake" else "聞いています…")
@@ -760,7 +794,8 @@ def _loop(cfg):
     # Keep track of whether the user originally wanted wake standby so idle returns to wake
     return_to_wake = settings()["mode"] == "wake"
 
-    cap = _capture_factory()
+    dev_id, dev_name = resolve_mic(settings().get("mic_name", ""))
+    cap = _capture_factory(device_id=dev_id) if _capture_factory is WinMMCapture else _capture_factory()
     try:
         cap.open()
     except Exception as e:
@@ -770,7 +805,7 @@ def _loop(cfg):
         log.warning("speech: mic open failed: %s", e)
         return
 
-    _state["mic"] = default_mic_name()
+    _state["mic"] = dev_name
     _state["listening"] = True
     _state["error"] = ""
     log.info("speech: local capture started (mic=%s)", _state["mic"] or "default")
