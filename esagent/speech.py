@@ -1,0 +1,884 @@
+"""Edge-independent resident local speech recognition (#341, AS-20).
+
+Captures 16 kHz / 16-bit mono PCM directly from the Windows default microphone via winmm.dll
+(ctypes, stdlib only), runs lightweight energy VAD, and transcribes utterances with a local
+whisper.cpp HTTP server (whisper-server.exe). Works even when Edge / the chat window is closed.
+
+Engine lifecycle mirrors esagent/voice.py: Es starts whisper-server on demand (GPU with automatic
+CPU fallback), stops it after an idle timeout to free VRAM, and binds it to a Windows Job Object
+so it never outlives the server. Audio stays in memory and is never written to disk.
+"""
+import atexit
+import collections
+import ctypes
+import io
+import json
+import logging
+import math
+import os
+import re
+import struct
+import subprocess
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import wave
+
+import db
+import voice
+
+log = logging.getLogger("esagent")
+
+SAMPLE_RATE = 16000
+CHANNELS = 1
+SAMPLE_WIDTH = 2  # 16-bit signed PCM
+FRAME_MS = 50
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 800 samples
+FRAME_BYTES = FRAME_SAMPLES * SAMPLE_WIDTH      # 1600 bytes
+
+DEFAULT_URL = "http://127.0.0.1:8178"
+DEFAULT_DIR = os.path.join(db.DATA_DIR, "whisper")
+DEFAULT_SERVER = os.path.join(DEFAULT_DIR, "whisper-server.exe")
+DEFAULT_MODEL = os.path.join(DEFAULT_DIR, "ggml-large-v3-turbo-q5_0.bin")
+NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
+START_WAIT = 60         # seconds to wait for whisper-server startup
+
+SETTINGS = {
+    "backend": "edge",   # "local" or "edge"
+    "mode": "off",       # "off", "wake", "active"
+    "use_gpu": True,
+}
+
+# Common Whisper hallucinations on quiet/ambient Japanese audio
+_HALLUCINATIONS = {
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございます",
+    "チャンネル登録よろしくお願いします",
+    "おやすみなさい",
+    "お疲れ様でした",
+    "ありがとうございました",
+    "字幕",
+    "音楽",
+    "拍手",
+    "笑",
+}
+_BRACKET_NOISE = re.compile(r"^\s*[\[\(（【♪♫].*[\]\)）】♪♫]\s*$")
+
+_NORM_DROP = re.compile(r"[\s、。，．,.!！?？・「」『』（）()…ー〜~\"'“”]")
+_WAKE_RE = re.compile(
+    r"^(?:(?:ねえ|ねぇ|ねー|おい|ちょっと|あの|ねえねえ|ねぇねぇ|もしもし))?"
+    r"(?:es|えす|エス|s)(?:さん|ちゃん)?$"
+)
+_ES_CALLED = re.compile(
+    r"(^|[^A-Za-z0-9Ａ-Ｚａ-ｚ０-９])(おい|ねえ|ねぇ|ねー)\s*[SＳ](?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"
+)
+_ES_NAME = re.compile(
+    r"(^|[^A-Za-z0-9Ａ-Ｚａ-ｚ０-９])(?<!より)(?<![かとや・])[SＳ]"
+    r"(?=\s*(?:が|って|さん|ちゃん|に聞|は(?:どう|なんで|何|今))|、?聞こえ)"
+)
+
+
+# ---- pure text & audio helpers --------------------------------------------------------------
+
+def norm(text):
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return _NORM_DROP.sub("", s)
+
+
+def _grams(s):
+    return {s[i:i + 2] for i in range(max(0, len(s) - 1))}
+
+
+def is_echo(heard, es_lines):
+    """True when `heard` overlaps Es's own recent VOICEVOX speech (same rule as listen.js)."""
+    h = norm(heard)
+    if not h:
+        return True
+    for line in es_lines or []:
+        l = norm(line)
+        if not l:
+            continue
+        if len(h) < 4:
+            if h == l:
+                return True
+            continue
+        if h in l:
+            return True
+        hg = _grams(h)
+        if not hg:
+            continue
+        lg = _grams(l)
+        if sum(1 for g in hg if g in lg) / len(hg) >= 0.5:
+            return True
+    return False
+
+
+def is_wake_call(text):
+    """Standalone call to Es ('Es', 'エス', 'ねえEs', etc.); rejects 'ESの提出', 'エスプレッソ'."""
+    n = norm(text)
+    return bool(n) and bool(_WAKE_RE.match(n))
+
+
+def is_hallucination(text):
+    s = str(text or "").strip()
+    if not s or _BRACKET_NOISE.match(s):
+        return True
+    return norm(s) in _HALLUCINATIONS
+
+
+def fix_heard(text, table=None):
+    out = str(text or "")
+    for word, heard_list in (table or {}).items():
+        for h in heard_list or []:
+            if not h:
+                continue
+            out = re.sub(re.escape(h) + r"(?![0-9０-９])", word, out)
+    out = _ES_CALLED.sub(lambda m: f"{m.group(1)}{m.group(2)}Es", out)
+    return _ES_NAME.sub(lambda m: f"{m.group(1)}Es", out)
+
+
+def pcm_db(frame_bytes):
+    """RMS level in dBFS for 16-bit signed little-endian PCM bytes."""
+    n = len(frame_bytes) // 2
+    if n <= 0:
+        return -100.0
+    samples = struct.unpack(f"<{n}h", frame_bytes[:n * 2])
+    mean_sq = sum(s * s for s in samples) / (n * 32768.0 * 32768.0)
+    return 10.0 * math.log10(mean_sq + 1e-12)
+
+
+def pcm_to_wav(pcm_bytes, sample_rate=SAMPLE_RATE):
+    """Wrap raw 16-bit mono PCM in an in-memory WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(SAMPLE_WIDTH)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+class EnergyVad:
+    """Adaptive-floor energy VAD operating on 50 ms PCM frames.
+
+    Keeps a short pre-roll ring buffer so the start of 'Es' is never clipped.
+    feed(frame_bytes) returns (event, payload):
+      - ('start', None)  when speech begins
+      - ('end', pcm)     when a complete utterance ends
+      - (None, None)     otherwise
+    """
+
+    def __init__(self, silence_ms=900, min_speech_ms=250, max_speech_ms=15000, pre_roll_ms=300):
+        self.silence_frames = max(4, int(silence_ms // FRAME_MS))
+        self.min_frames = max(2, int(min_speech_ms // FRAME_MS))
+        self.max_frames = max(20, int(max_speech_ms // FRAME_MS))
+        self.pre_roll = collections.deque(maxlen=max(1, int(pre_roll_ms // FRAME_MS)))
+        self.floor = -60.0
+        self.loud = 0
+        self.still = 0
+        self.active = False
+        self.chunks = []
+
+    def reset(self):
+        self.loud = 0
+        self.still = 0
+        self.active = False
+        self.chunks = []
+        self.pre_roll.clear()
+
+    def feed(self, frame_bytes):
+        db_val = pcm_db(frame_bytes)
+        speaking = db_val > self.floor + 12.0 and db_val > -55.0
+        if not self.active:
+            self.floor = min(-20.0, 0.98 * self.floor + 0.02 * db_val)
+            self.pre_roll.append(frame_bytes)
+            if speaking:
+                self.loud += 1
+                if self.loud >= 3:
+                    self.active = True
+                    self.still = 0
+                    self.chunks = list(self.pre_roll)
+                    return "start", None
+            else:
+                self.loud = 0
+            return None, None
+
+        self.chunks.append(frame_bytes)
+        if speaking:
+            self.still = 0
+        else:
+            self.still += 1
+
+        if len(self.chunks) >= self.max_frames:
+            # Too long (likely BGM or continuous noise): adapt floor and drop.
+            self.floor = min(-20.0, db_val - 3.0)
+            self.reset()
+            return None, None
+
+        if self.still >= self.silence_frames:
+            # Trim trailing silence except 2 frames for clean word endings
+            keep = max(0, len(self.chunks) - max(0, self.still - 2))
+            speech_frames = keep - len(self.pre_roll)
+            pcm = b"".join(self.chunks[:keep])
+            self.reset()
+            if speech_frames >= self.min_frames and pcm:
+                return "end", pcm
+        return None, None
+
+
+# ---- Windows winmm.dll microphone capture ---------------------------------------------------
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", ctypes.c_uint16),
+        ("nChannels", ctypes.c_uint16),
+        ("nSamplesPerSec", ctypes.c_uint32),
+        ("nAvgBytesPerSec", ctypes.c_uint32),
+        ("nBlockAlign", ctypes.c_uint16),
+        ("wBitsPerSample", ctypes.c_uint16),
+        ("cbSize", ctypes.c_uint16),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p),
+        ("dwBufferLength", ctypes.c_uint32),
+        ("dwBytesRecorded", ctypes.c_uint32),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", ctypes.c_uint32),
+        ("dwLoops", ctypes.c_uint32),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
+
+
+class _WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.c_uint16),
+        ("wPid", ctypes.c_uint16),
+        ("vDriverVersion", ctypes.c_uint32),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.c_uint32),
+        ("wChannels", ctypes.c_uint16),
+        ("wReserved1", ctypes.c_uint16),
+    ]
+
+
+def default_mic_name():
+    """Name of the Windows default audio input device (best-effort)."""
+    if os.name != "nt":
+        return ""
+    try:
+        winmm = ctypes.windll.winmm
+        caps = _WAVEINCAPSW()
+        # WAVE_MAPPER = -1 (0xFFFFFFFF)
+        if winmm.waveInGetDevCapsW(ctypes.c_uint32(0xFFFFFFFF), ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            return caps.szPname.strip()
+        if winmm.waveInGetDevCapsW(0, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+            return caps.szPname.strip()
+    except Exception:
+        pass
+    return ""
+
+
+class WinMMCapture:
+    """16 kHz / 16-bit mono microphone stream using winmm.dll waveIn* API."""
+
+    _WAVE_MAPPER = 0xFFFFFFFF
+    _WAVE_FORMAT_PCM = 1
+    _CALLBACK_EVENT = 0x00050000
+    _WHDR_DONE = 0x00000001
+
+    def __init__(self, num_buffers=6):
+        self.num_buffers = num_buffers
+        self._winmm = ctypes.windll.winmm
+        self._k32 = ctypes.windll.kernel32
+        self._hwi = ctypes.c_void_p()
+        self._event = None
+        self._buffers = []
+        self._headers = []
+        self._closed = False
+
+    def open(self):
+        self._k32.CreateEventW.restype = ctypes.c_void_p
+        self._event = self._k32.CreateEventW(None, False, False, None)
+        if not self._event:
+            raise SpeechError("マイク待機イベントを作成できませんでした。")
+        fmt = _WAVEFORMATEX(
+            wFormatTag=self._WAVE_FORMAT_PCM,
+            nChannels=CHANNELS,
+            nSamplesPerSec=SAMPLE_RATE,
+            nAvgBytesPerSec=SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH,
+            nBlockAlign=CHANNELS * SAMPLE_WIDTH,
+            wBitsPerSample=SAMPLE_WIDTH * 8,
+            cbSize=0,
+        )
+        res = self._winmm.waveInOpen(
+            ctypes.byref(self._hwi),
+            ctypes.c_uint32(self._WAVE_MAPPER),
+            ctypes.byref(fmt),
+            ctypes.c_void_p(self._event),
+            0,
+            ctypes.c_uint32(self._CALLBACK_EVENT),
+        )
+        if res != 0:
+            self.close()
+            raise SpeechError(f"マイクを開けませんでした（winmm error {res}）。Windows の入力デバイスを確認してください。")
+
+        for _ in range(self.num_buffers):
+            buf = ctypes.create_string_buffer(FRAME_BYTES)
+            hdr = _WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = FRAME_BYTES
+            self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._buffers.append(buf)
+            self._headers.append(hdr)
+
+        res = self._winmm.waveInStart(self._hwi)
+        if res != 0:
+            self.close()
+            raise SpeechError(f"録音を開始できませんでした（winmm error {res}）。")
+
+    def read_frames(self, timeout_ms=200):
+        """Wait for completed buffers and return a list of raw PCM byte chunks."""
+        if self._closed or not self._event:
+            return []
+        self._k32.WaitForSingleObject(ctypes.c_void_p(self._event), ctypes.c_uint32(timeout_ms))
+        out = []
+        for buf, hdr in zip(self._buffers, self._headers):
+            if hdr.dwFlags & self._WHDR_DONE:
+                if hdr.dwBytesRecorded > 0:
+                    out.append(buf.raw[:hdr.dwBytesRecorded])
+                hdr.dwBytesRecorded = 0
+                hdr.dwFlags &= ~self._WHDR_DONE
+                if not self._closed:
+                    self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        return out
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._hwi.value:
+            try:
+                self._winmm.waveInStop(self._hwi)
+                self._winmm.waveInReset(self._hwi)
+                for hdr in self._headers:
+                    self._winmm.waveInUnprepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                self._winmm.waveInClose(self._hwi)
+            except Exception:
+                pass
+            self._hwi = ctypes.c_void_p()
+        if self._event:
+            try:
+                self._k32.CloseHandle(ctypes.c_void_p(self._event))
+            except Exception:
+                pass
+            self._event = None
+        self._buffers.clear()
+        self._headers.clear()
+
+
+# ---- whisper-server engine management -------------------------------------------------------
+
+class SpeechError(Exception):
+    pass
+
+
+_lock = threading.RLock()
+_proc = None
+_job = None
+_worker = None
+_stop_evt = threading.Event()
+_cfg_ref = None
+_hooks = {"on_transcript": None, "on_event": None}
+_capture_factory = WinMMCapture
+_state = {
+    "engine": "off",       # off | starting | ready | missing | error
+    "device": "",          # gpu | cpu | ""
+    "mic": "",
+    "error": "",
+    "status_line": "",
+    "last_text": "",
+    "last_speech": 0.0,
+    "pending_wake": False,
+    "listening": False,
+}
+
+
+def server_path(cfg):
+    p = (cfg or {}).get("whisper_server_path") or ""
+    if p:
+        return p
+    for candidate in (
+        DEFAULT_SERVER,
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "whisper.cpp", "whisper-server.exe"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return DEFAULT_SERVER
+
+
+def model_path(cfg):
+    p = (cfg or {}).get("whisper_model_path") or ""
+    if p:
+        return p
+    return DEFAULT_MODEL
+
+
+def installed(cfg):
+    sp = server_path(cfg)
+    mp = model_path(cfg)
+    return {
+        "server": os.path.isfile(sp),
+        "model": os.path.isfile(mp),
+        "server_path": sp,
+        "model_path": mp,
+    }
+
+
+def _whisper_url(cfg):
+    return ((cfg or {}).get("whisper_url") or DEFAULT_URL).rstrip("/")
+
+
+def _alive(url):
+    for path in ("/health", "/"):
+        try:
+            req = urllib.request.Request(url + path, method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                if r.status < 500:
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _bind_to_us(proc):
+    global _job
+    if os.name != "nt":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        if _job is None:
+            class BASIC(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", ctypes.c_uint32),
+                            ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", ctypes.c_uint32),
+                            ("f", ctypes.c_size_t), ("g", ctypes.c_uint32), ("h", ctypes.c_uint32)]
+
+            class EXTENDED(ctypes.Structure):
+                _fields_ = [("basic", BASIC), ("io", ctypes.c_uint64 * 6), ("p", ctypes.c_size_t * 4)]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            job = k32.CreateJobObjectW(None, None)
+            info = EXTENDED()
+            info.basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not job or not k32.SetInformationJobObject(ctypes.c_void_p(job), 9, ctypes.byref(info),
+                                                          ctypes.sizeof(info)):
+                raise OSError("job object")
+            _job = job
+        if not k32.AssignProcessToJobObject(ctypes.c_void_p(_job), ctypes.c_void_p(int(proc._handle))):
+            raise OSError("assign")
+    except Exception:
+        log.warning("speech: could not tie whisper-server to job object; stopped on exit instead")
+
+
+def _launch_engine(cfg, gpu):
+    global _proc
+    sp = server_path(cfg)
+    mp = model_path(cfg)
+    url = _whisper_url(cfg)
+    u = urllib.parse.urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = str(u.port or 8178)
+    cmd = [
+        sp,
+        "-m", mp,
+        "--host", host,
+        "--port", port,
+        "-l", "ja",
+    ]
+    if not gpu:
+        cmd.append("--no-gpu")
+    log.info("speech: starting whisper-server (%s): %s", "GPU" if gpu else "CPU", sp)
+    _proc = subprocess.Popen(
+        cmd,
+        cwd=os.path.dirname(sp),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=NO_WINDOW if os.name == "nt" else 0,
+    )
+    _bind_to_us(_proc)
+    _state.update(device="gpu" if gpu else "cpu", last_speech=time.time())
+
+
+def ensure_engine(cfg):
+    """Return whisper-server URL, starting the local server if needed."""
+    url = _whisper_url(cfg)
+    if _alive(url):
+        _state["engine"] = "ready"
+        return url
+    inst = installed(cfg)
+    if not inst["server"]:
+        _state["engine"] = "missing"
+        raise SpeechError(f"whisper-server.exe が見つかりません（{inst['server_path']}）。tools/setup_whisper.ps1 を実行してください。")
+    if not inst["model"]:
+        _state["engine"] = "missing"
+        raise SpeechError(f"Whisper モデルが見つかりません（{inst['model_path']}）。tools/setup_whisper.ps1 を実行してください。")
+
+    s = settings()
+    gpu = bool(s.get("use_gpu", cfg.get("whisper_use_gpu", True)))
+    with _lock:
+        if _proc is None or _proc.poll() is not None:
+            _launch_engine(cfg, gpu)
+    _state["engine"] = "starting"
+    deadline = time.time() + START_WAIT
+    while time.time() < deadline:
+        if _stop_evt.is_set():
+            raise SpeechError("音声認識が停止されました。")
+        with _lock:
+            dead = _proc is not None and _proc.poll() is not None
+        if dead:
+            if _state.get("device") == "gpu":
+                with _lock:
+                    if _proc is not None and _proc.poll() is not None and _state.get("device") == "gpu":
+                        log.warning("speech: whisper-server failed on GPU; falling back to CPU")
+                        _launch_engine(cfg, False)
+                continue
+            _state["engine"] = "error"
+            raise SpeechError("whisper-server が起動直後に終了しました。")
+        if _alive(url):
+            _state["engine"] = "ready"
+            return url
+        time.sleep(0.4)
+    _state["engine"] = "error"
+    raise SpeechError("whisper-server の起動がタイムアウトしました。")
+
+
+def stop_engine():
+    """Stop the whisper-server process started by Es (frees VRAM)."""
+    global _proc
+    with _lock:
+        proc, _proc = _proc, None
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if proc:
+        _state.update(engine="off", device="")
+        log.info("speech: stopped whisper-server (VRAM released)")
+
+
+atexit.register(stop_engine)
+
+
+def transcribe_wav(wav_bytes, cfg, timeout=30):
+    """Send in-memory WAV bytes to local whisper-server /inference and return text."""
+    url = ensure_engine(cfg)
+    boundary = f"----EsAgentSpeech{uuid.uuid4().hex}"
+    parts = []
+
+    def add_field(name, value):
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+
+    add_field("language", "ja")
+    add_field("response_format", "json")
+    add_field("temperature", "0.0")
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
+        f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+    )
+    parts.append(wav_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        url + "/inference",
+        data=body,
+        method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        raise SpeechError(f"whisper-server への送信に失敗しました（{type(e).__name__}）。") from e
+
+    _state["last_speech"] = time.time()
+    try:
+        data = json.loads(raw)
+        return str(data.get("text") or "").strip()
+    except json.JSONDecodeError:
+        return raw.strip()
+
+
+# ---- settings & status ----------------------------------------------------------------------
+
+def settings():
+    try:
+        saved = json.loads(db.get_setting("speech") or "{}")
+    except Exception:
+        saved = {}
+    return {**SETTINGS, **{k: saved[k] for k in SETTINGS if k in saved}}
+
+
+def status(cfg=None):
+    cfg = cfg if cfg is not None else (_cfg_ref or {})
+    s = settings()
+    inst = installed(cfg)
+    return {
+        **s,
+        "engine": _state["engine"],
+        "device": _state["device"],
+        "mic": _state["mic"],
+        "error": _state["error"],
+        "status_line": _state["status_line"],
+        "last_text": _state["last_text"],
+        "pending_wake": _state["pending_wake"],
+        "listening": _state["listening"],
+        "installed": inst,
+        "ready": inst["server"] and inst["model"],
+    }
+
+
+def _emit(kind, **payload):
+    cb = _hooks.get("on_event")
+    if cb:
+        try:
+            cb(kind, payload)
+        except Exception:
+            log.exception("speech: event hook failed")
+
+
+def _set_line(text):
+    _state["status_line"] = text
+    _emit("speech", status_line=text, mode=settings()["mode"], pending_wake=_state["pending_wake"])
+
+
+def configure(cfg, on_transcript=None, on_event=None):
+    global _cfg_ref
+    _cfg_ref = cfg
+    if on_transcript is not None:
+        _hooks["on_transcript"] = on_transcript
+    if on_event is not None:
+        _hooks["on_event"] = on_event
+
+
+def update(cfg, backend=None, mode=None, use_gpu=None):
+    global _cfg_ref
+    _cfg_ref = cfg
+    s = settings()
+    prev_gpu = s["use_gpu"]
+    if backend in ("local", "edge"):
+        s["backend"] = backend
+    if mode in ("off", "wake", "active"):
+        s["mode"] = mode
+    if use_gpu is not None:
+        s["use_gpu"] = bool(use_gpu)
+    db.set_setting("speech", json.dumps(s))
+
+    if use_gpu is not None and s["use_gpu"] != prev_gpu:
+        stop_engine()
+
+    if s["backend"] == "local" and s["mode"] in ("wake", "active"):
+        _state["error"] = ""
+        _state["pending_wake"] = False
+        _set_line("「Es」待機中…" if s["mode"] == "wake" else "聞いています…")
+        start_worker(cfg)
+    else:
+        stop_worker()
+        if s["backend"] != "local" or s["mode"] == "off":
+            stop_engine()
+        _state.update(pending_wake=False, error="", status_line="")
+    return status(cfg)
+
+
+# ---- resident capture + VAD + wake/active state machine -------------------------------------
+
+def start_worker(cfg=None):
+    global _worker, _cfg_ref
+    if cfg is not None:
+        _cfg_ref = cfg
+    with _lock:
+        if _worker and _worker.is_alive():
+            return
+        _stop_evt.clear()
+        _worker = threading.Thread(target=_loop, args=(_cfg_ref or {},), name="speech-local", daemon=True)
+        _worker.start()
+
+
+def stop_worker():
+    global _worker
+    _stop_evt.set()
+    with _lock:
+        w = _worker
+        _worker = None
+    if w and w.is_alive() and w is not threading.current_thread():
+        w.join(timeout=2.0)
+    _state["listening"] = False
+
+
+def start(cfg, on_transcript=None, on_event=None):
+    """Server startup entry point: resumes local listening if saved in DB."""
+    configure(cfg, on_transcript=on_transcript, on_event=on_event)
+    s = settings()
+    if s["backend"] == "local" and s["mode"] in ("wake", "active"):
+        start_worker(cfg)
+
+
+def _switch_mode(new_mode):
+    s = settings()
+    if s["mode"] != new_mode:
+        s["mode"] = new_mode
+        db.set_setting("speech", json.dumps(s))
+    return s
+
+
+def _loop(cfg):
+    vad = EnergyVad(silence_ms=min(1000, int(cfg.get("listen_silence_ms", 1200))))
+    wake_delay_s = max(0.3, int(cfg.get("listen_wake_delay_ms", 1500)) / 1000.0)
+    wake_idle_s = max(0.0, int(cfg.get("listen_wake_idle_ms", 60000)) / 1000.0)
+    idle_vram_s = max(60.0, float(cfg.get("whisper_idle_minutes", 15)) * 60.0)
+
+    pending_wake_until = 0.0
+    active_since = time.time()
+    # Keep track of whether the user originally wanted wake standby so idle returns to wake
+    return_to_wake = settings()["mode"] == "wake"
+
+    cap = _capture_factory()
+    try:
+        cap.open()
+    except Exception as e:
+        _state["error"] = str(e)
+        _state["listening"] = False
+        _set_line(str(e))
+        log.warning("speech: mic open failed: %s", e)
+        return
+
+    _state["mic"] = default_mic_name()
+    _state["listening"] = True
+    _state["error"] = ""
+    log.info("speech: local capture started (mic=%s)", _state["mic"] or "default")
+
+    try:
+        while not _stop_evt.is_set():
+            s = settings()
+            if s["backend"] != "local" or s["mode"] == "off":
+                break
+            mode = s["mode"]
+            if mode == "wake":
+                return_to_wake = True
+
+            now = time.time()
+            # 1) Confirm pending wake after false-trigger delay if silence held
+            if pending_wake_until and now >= pending_wake_until:
+                pending_wake_until = 0.0
+                _state["pending_wake"] = False
+                if mode == "wake":
+                    _switch_mode("active")
+                    active_since = now
+                    _set_line("聞いています…")
+                    _emit("pet_say", text="なあに？")
+                    log.info("speech: wake confirmed -> active")
+
+            # 2) Auto-return from active to wake after idle timeout
+            if mode == "active" and return_to_wake and wake_idle_s > 0 and (now - active_since) >= wake_idle_s:
+                _switch_mode("wake")
+                _set_line("「Es」待機中…")
+                log.info("speech: active idle -> wake")
+
+            # 3) Release whisper-server VRAM after long silence
+            if _proc is not None and _state["last_speech"] and (now - _state["last_speech"]) >= idle_vram_s:
+                stop_engine()
+
+            frames = cap.read_frames(timeout_ms=150)
+            for frame in frames:
+                if _stop_evt.is_set():
+                    break
+                ev, pcm = vad.feed(frame)
+                if ev == "start":
+                    if pending_wake_until:
+                        # Another word followed "Es" during delay -> cancel wake!
+                        pending_wake_until = 0.0
+                        _state["pending_wake"] = False
+                        _set_line("「Es」待機中…（別の言葉が続いたためキャンセル）")
+                        log.info("speech: pending wake cancelled by continued speech")
+                    if settings()["mode"] == "active":
+                        active_since = time.time()
+                        _emit("pet_hearing")
+                elif ev == "end" and pcm:
+                    active_since = time.time()
+                    _handle_utterance(pcm, cfg, wake_delay_s, lambda until: _set_pending(until))
+                    if _pending_holder[0]:
+                        pending_wake_until = _pending_holder[0]
+                        _pending_holder[0] = 0.0
+    finally:
+        cap.close()
+        _state["listening"] = False
+        _state["pending_wake"] = False
+        log.info("speech: local capture stopped")
+
+
+_pending_holder = [0.0]
+
+
+def _set_pending(until):
+    _pending_holder[0] = until
+
+
+def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
+    """Transcribe one VAD utterance and route it through wake/echo/chat logic."""
+    mode = settings()["mode"]
+    try:
+        wav = pcm_to_wav(pcm)
+        text = transcribe_wav(wav, cfg)
+    except Exception as e:
+        _state["error"] = str(e)
+        _set_line(str(e))
+        log.warning("speech: transcribe failed: %s", e)
+        return
+
+    _state["error"] = ""
+    if not text or is_hallucination(text):
+        return
+    if is_echo(text, voice.recent_lines()):
+        log.debug("speech: dropped echo: %s", text)
+        return
+
+    _state["last_text"] = text
+    if mode == "wake":
+        if is_wake_call(text):
+            _state["pending_wake"] = True
+            _set_line(f"「Es」を検知… {wake_delay_s:.1f} 秒後に会話モードにします（別の言葉が続くとキャンセル）")
+            schedule_wake(time.time() + wake_delay_s)
+        else:
+            _set_line("「Es」待機中…")
+        return
+
+    # Active mode: barge-in stop VOICEVOX, apply corrections, dispatch to chat
+    voice.stop()
+    fixed = fix_heard(text, voice.listen_corrections(cfg))
+    _set_line(f"送信：{fixed}")
+    cb = _hooks.get("on_transcript")
+    if cb:
+        try:
+            cb(fixed)
+        except Exception:
+            log.exception("speech: on_transcript failed")
+    if settings()["mode"] == "active":
+        _set_line("聞いています…")

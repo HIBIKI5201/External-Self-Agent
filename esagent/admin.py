@@ -27,6 +27,8 @@ FIELDS = {
     "voice_max_chars": ("読み上げ", "1 回に読み上げる最大文字数", "int", 200, (20, 2000)),
     "listen_wake_delay_ms": ("会話モード", "「Es」と呼んでから会話モードになるまでの待ち時間（ミリ秒）", "int", 1500, (300, 5000)),
     "listen_wake_idle_ms": ("会話モード", "会話モードで無音が続いたら待機に戻る時間（ミリ秒、0 で戻らない）", "int", 60000, (0, 600000)),
+    "whisper_use_gpu": ("会話モード", "ローカル音声認識（whisper.cpp）で GPU を使う（オフで CPU / VRAM 0GB）", "bool", True, None),
+    "whisper_idle_minutes": ("会話モード", "無音が続いたら whisper-server を止めて VRAM を解放する時間（分）", "int", 15, (1, 1440)),
 }
 
 

@@ -129,6 +129,7 @@
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("es-listen") : null;
   let rec = null, on = false, mode = "off", wakePref = false;
+  let speechBackend = "edge", localPoll = null, localReady = false;
   let heard = "", timer = null, restart = null, epoch = 0;
   let wakeTimer = null, wakeClear = null, idleTimer = null;
   let parts = [];  // [final text, confidence] of what is being said, for sureness (#174)
@@ -170,6 +171,11 @@
       wbtn.classList.toggle("on", wakePref);
       wbtn.setAttribute("aria-pressed", wakePref ? "true" : "false");
       wbtn.textContent = wakePref ? (mode === "wake" ? "Es 待機中" : "Es 待機：オン") : "Es 待機";
+    }
+    const bbtn = $("#speech-backend");
+    if (bbtn && bbtn !== $("#listen-line") && bbtn !== btn && bbtn !== wbtn) {
+      bbtn.classList.toggle("on", speechBackend === "local");
+      bbtn.textContent = speechBackend === "local" ? "音声: ローカル" : "音声: Edge";
     }
     const line = $("#listen-line");
     line.hidden = !on && !state && !text;  // a reason the mode stopped stays visible
@@ -480,7 +486,60 @@
     if (mode === "active") resetIdle();
   }
 
+  function applyLocalState(st) {
+    if (!st || typeof st !== "object") return;
+    speechBackend = st.backend === "local" ? "local" : "edge";
+    localReady = !!st.ready;
+    if (speechBackend !== "local") {
+      clearInterval(localPoll); localPoll = null;
+      return;
+    }
+    mode = st.mode || "off";
+    on = mode === "wake" || mode === "active";
+    if (mode === "wake") wakePref = true;
+    if (st.mic) mic = st.mic;
+    const msg = st.error || st.status_line || (mode === "wake" ? "「Es」待機中…" : mode === "active" ? "聞いています…" : "");
+    show(msg);
+    if (on && !localPoll) {
+      localPoll = setInterval(() => {
+        fetch("/api/speech").then(r => r.json()).then(applyLocalState).catch(() => {});
+      }, 1500);
+    } else if (!on && localPoll) {
+      clearInterval(localPoll); localPoll = null;
+    }
+  }
+
+  async function setLocalMode(targetMode) {
+    try {
+      const st = await post("/api/speech", { backend: "local", mode: targetMode });
+      applyLocalState(st);
+    } catch {
+      show("ローカル音声認識の切り替えに失敗しました");
+    }
+  }
+
+  async function toggleBackend() {
+    const next = speechBackend === "local" ? "edge" : "local";
+    if (next === "local") {
+      stop();  // stop Edge before switching to local
+      const targetMode = wakePref ? "wake" : "off";
+      await setLocalMode(targetMode);
+    } else {
+      clearInterval(localPoll); localPoll = null;
+      try {
+        const st = await post("/api/speech", { backend: "edge", mode: "off" });
+        applyLocalState(st);
+      } catch {}
+      show("");
+      if (wakePref && Rec) startMode("wake");
+    }
+  }
+
   async function toggle() {
+    if (speechBackend === "local") {
+      if (on && mode === "active") return setLocalMode(wakePref ? "wake" : "off");
+      return setLocalMode("active");
+    }
     if (on && mode === "active") {
       if (wakePref) {
         mode = "wake";
@@ -505,6 +564,14 @@
   async function toggleWake() {
     wakePref = !wakePref;
     try { localStorage.setItem("es.wake", wakePref ? "1" : "0"); } catch {}
+    if (speechBackend === "local") {
+      if (wakePref) {
+        if (!on) return setLocalMode("wake");
+        return show("聞いています…");
+      }
+      if (on && mode === "wake") return setLocalMode("off");
+      return show(on ? "聞いています…" : "");
+    }
     if (wakePref) {
       if (!on) return startMode("wake");
       if (mode === "active") resetIdle();
@@ -521,7 +588,7 @@
   // Back in front with the mode on but no session (a restart was held back while hidden): start again.
   document.addEventListener?.("visibilitychange", () => {
     // A restart timer held back while hidden is replaced by starting now.
-    if (document.visibilityState === "visible" && on && !rec) { clearTimeout(restart); restart = null; note("restart", "visible"); start(); }
+    if (document.visibilityState === "visible" && speechBackend === "edge" && on && !rec) { clearTimeout(restart); restart = null; note("restart", "visible"); start(); }
   });
   window.EsListen = {
     init() {
@@ -529,12 +596,21 @@
       const wbtn = $("#wake");
       if (wbtn && wbtn !== $("#listen-line") && wbtn !== $("#listen")) {
         wbtn.onclick = toggleWake;
-        if (!Rec) wbtn.title = "この画面では音声認識を使えません";
+        if (!Rec) wbtn.title = "この画面では Edge 音声認識を使えません（ローカル切替は利用可能）";
       }
-      if (!Rec) $("#listen").title = "この画面では音声認識を使えません";
+      const bbtn = $("#speech-backend");
+      if (bbtn && bbtn !== $("#listen-line") && bbtn !== $("#listen") && bbtn !== wbtn) {
+        bbtn.onclick = toggleBackend;
+      }
+      if (!Rec) $("#listen").title = "この画面では Edge 音声認識を使えません（ローカル切替は利用可能）";
       try { wakePref = typeof localStorage !== "undefined" && localStorage.getItem("es.wake") === "1"; } catch {}
       show("");
-      if (wakePref && Rec) startMode("wake");
+      fetch("/api/speech").then(r => r.json()).then((st) => {
+        applyLocalState(st);
+        if (speechBackend === "edge" && wakePref && Rec && !on) startMode("wake");
+      }).catch(() => {
+        if (wakePref && Rec && !on) startMode("wake");
+      });
     },
   };
 })();

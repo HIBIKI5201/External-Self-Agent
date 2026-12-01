@@ -53,6 +53,7 @@ import gmail_view  # noqa: E402
 import gapi  # noqa: E402
 import feedback  # noqa: E402
 import pet_react  # noqa: E402
+import speech  # noqa: E402
 import voice  # noqa: E402
 import runtime_log
 import playback
@@ -86,6 +87,7 @@ def state():
         "companion": companion.stats(),
         "activity": activity.stats(),
         "voice": voice.status(CFG),
+        "speech": speech.status(CFG),
     }
 
 
@@ -288,6 +290,7 @@ GET = _table({
     "/api/pomo": Route(lambda q: pomodoro.state(CFG)),
     "/api/reminders": Route(lambda q: {"reminders": reminders.list_reminders(include_fired=q.get("all") == "1")}),
     "/api/voice": Route(lambda q: voice.status(CFG)),
+    "/api/speech": Route(lambda q: speech.status(CFG)),
     "/api/events": Route(_events),
     "/api/pet": Route(lambda q: pet_state()),
     "/api/progress": Route(lambda q: conversation_state.snapshot()),
@@ -584,6 +587,9 @@ POST = _table({
     r"/api/handoffs/(\d+)/dismiss": Route(_dismiss_handoff),
     # reading aloud on/off and volume (#44)
     "/api/voice": Route(lambda body: voice.update(CFG, enabled=body.get("enabled"), volume=body.get("volume")), **_LOCAL),
+    # Edge-independent local speech recognition (#341)
+    "/api/speech": Route(lambda body: speech.update(CFG, backend=body.get("backend"),
+                                                    mode=body.get("mode"), use_gpu=body.get("use_gpu")), **_LOCAL),
     "/api/feedback": Route(_feedback),
     "/api/listen/diag": Route(_listen_diag),
     "/api/listen/log": Route(_listen_log),
@@ -832,6 +838,27 @@ def _quiet(fn):
         log.info("calendar: %s", e)
 
 
+def _speech_transcript(text):
+    """Run a locally recognised voice utterance through chat without blocking mic capture (#341)."""
+    def run():
+        try:
+            _chat({"text": text, "via": "voice"})
+        except Exception:
+            log.exception("speech: chat dispatch failed")
+    threading.Thread(target=run, name="speech-chat", daemon=True).start()
+
+
+def _speech_event(kind, payload):
+    if kind == "pet_hearing":
+        events.push("pet_hearing")
+    elif kind == "pet_say":
+        msg = payload.get("text") or "なあに？"
+        events.push("speech_wake", text=msg)
+        voice.say(CFG, msg, wake=False)
+    else:
+        events.push(kind, **payload)
+
+
 def main():
     os.makedirs(db.DATA_DIR, exist_ok=True)
     handler = runtime_log.handler(db.DATA_DIR, CFG)
@@ -854,6 +881,7 @@ def main():
     threading.Thread(target=_pomo_loop, name="pomodoro", daemon=True).start()
     threading.Thread(target=_reminder_loop, name="reminders", daemon=True).start()
     threading.Thread(target=_pending_loop, name="pending", daemon=True).start()
+    speech.start(CFG, on_transcript=_speech_transcript, on_event=_speech_event)
     if pet_enabled():
         _start_pet()
     log.info("EsAgent listening on http://127.0.0.1:%s", CFG["port"])

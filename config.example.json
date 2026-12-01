@@ -51,5 +51,10 @@
   "listen_wake_delay_ms": 1500,
   "listen_wake_idle_ms": 60000,
   "listen_min_confidence": 0.5,
-  "listen_corrections": {"Warframe": ["ウォーフレーム", "四フレーム", "五フレーム"]}
+  "listen_corrections": {"Warframe": ["ウォーフレーム", "四フレーム", "五フレーム"]},
+  "whisper_url": "http://127.0.0.1:8178",
+  "whisper_server_path": "",
+  "whisper_model_path": "",
+  "whisper_use_gpu": true,
+  "whisper_idle_minutes": 15
 }
