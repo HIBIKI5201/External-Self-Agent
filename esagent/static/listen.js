@@ -129,7 +129,7 @@
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
   const channel = "BroadcastChannel" in window ? new BroadcastChannel("es-listen") : null;
   let rec = null, on = false, mode = "off", wakePref = false;
-  let speechBackend = "edge", localPoll = null, localReady = false;
+  let speechBackend = "edge", localPoll = null, localReady = false, micsKey = "";
   let heard = "", timer = null, restart = null, epoch = 0;
   let wakeTimer = null, wakeClear = null, idleTimer = null;
   let parts = [];  // [final text, confidence] of what is being said, for sureness (#174)
@@ -486,10 +486,32 @@
     if (mode === "active") resetIdle();
   }
 
+  function renderMics(st) {
+    const sel = $("#speech-mic");
+    if (!sel || sel === $("#listen-line") || sel === $("#listen")) return;
+    const isLocal = speechBackend === "local";
+    sel.hidden = !isLocal;
+    if (!isLocal || !Array.isArray(st?.mics)) return;
+    const key = st.mics.map((m) => `${m.id}:${m.name}`).join("|");
+    if (key !== micsKey) {
+      micsKey = key;
+      sel.innerHTML = "";
+      for (const m of st.mics) {
+        const opt = document.createElement("option");
+        opt.value = m.id < 0 ? "" : m.name;
+        opt.textContent = m.name;
+        sel.appendChild(opt);
+      }
+    }
+    const want = st.mic_name || "";
+    if (sel.value !== want) sel.value = want;
+  }
+
   function applyLocalState(st) {
     if (!st || typeof st !== "object") return;
     speechBackend = st.backend === "local" ? "local" : "edge";
     localReady = !!st.ready;
+    renderMics(st);
     if (speechBackend !== "local") {
       clearInterval(localPoll); localPoll = null;
       return;
@@ -601,6 +623,17 @@
       const bbtn = $("#speech-backend");
       if (bbtn && bbtn !== $("#listen-line") && bbtn !== $("#listen") && bbtn !== wbtn) {
         bbtn.onclick = toggleBackend;
+      }
+      const msel = $("#speech-mic");
+      if (msel && msel !== $("#listen-line") && msel !== $("#listen") && msel !== wbtn && msel !== bbtn) {
+        msel.onchange = async () => {
+          try {
+            const st = await post("/api/speech", { mic_name: msel.value });
+            applyLocalState(st);
+          } catch {
+            show("マイクの切り替えに失敗しました");
+          }
+        };
       }
       if (!Rec) $("#listen").title = "この画面では Edge 音声認識を使えません（ローカル切替は利用可能）";
       try { wakePref = typeof localStorage !== "undefined" && localStorage.getItem("es.wake") === "1"; } catch {}

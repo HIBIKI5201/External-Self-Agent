@@ -83,6 +83,14 @@ class SpeechTest(unittest.TestCase):
             "おいEs、Warframeやろう",
         )
 
+    def test_list_and_resolve_mics(self):
+        mics = speech.list_mics()
+        self.assertGreaterEqual(len(mics), 1)
+        self.assertEqual(mics[0]["id"], -1)
+        dev_id, dev_name = speech.resolve_mic("")
+        self.assertEqual(dev_id, -1)
+        self.assertTrue(bool(dev_name))
+
     def test_vad_detects_utterance_and_builds_wav(self):
         vad = speech.EnergyVad(silence_ms=300, min_speech_ms=150, max_speech_ms=5000, pre_roll_ms=100)
         quiet = _make_frame(5)
