@@ -9,7 +9,10 @@ import care  # noqa: E402
 import db  # noqa: E402
 import profile  # noqa: E402
 
-NOW = dt.datetime(2026, 11, 6, 15, 0)
+NOW = dt.datetime.combine(
+    (dt.datetime.now() - dt.timedelta(hours=profile.DAY_START_HOUR)).date(),
+    dt.time(15, 0),
+)
 
 
 def _evenings(days, last="01:00", start=1):
