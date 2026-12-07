@@ -36,7 +36,7 @@ def test_es_speaks_as_boku_to_kimi():
     assert "ボク" in brain.PERSONA and "キミ" in brain.PERSONA and "です/ます" in brain.PERSONA
 
 
-def _three_days(active):
+def _three_days(active, focusing=True):
     """Run the cat's caring turns over three days (in seconds from the start), with input whenever
     `active(t)`; return the times a line was said. The clock and the input time are both stand-ins."""
     rng, said, last_input, t, kind = random.Random(4), [], 0.0, 0.0, None
@@ -45,7 +45,7 @@ def _three_days(active):
         for s in range(int(t) - 60, int(t) + 1, 60):  # input during the last minute before the turn
             if active(s):
                 last_input = s
-        if care.due(t - last_input):
+        if care.due(t - last_input, focusing=focusing):
             kind, line = care.pick(int(t // 3600) % 24, kind, rng)
             said.append(t)
     return said
@@ -67,10 +67,11 @@ def test_coming_back_brings_one_line_at_the_next_turn_not_the_saved_up_ones():
     assert all(g >= care.MIN_MINUTES * 60 for g in gaps), gaps  # one per turn, never a burst
 
 
-def test_due_keeps_the_old_reasons_too():
-    assert care.due(0) and care.due(care.AWAY_MINUTES * 60 - 1)
-    assert not care.due(care.AWAY_MINUTES * 60)
-    assert not care.due(0, focusing=True) and not care.due(0, busy=True)
+def test_due_only_runs_while_focusing_present_and_not_busy():
+    assert care.due(0, focusing=True) and care.due(care.AWAY_MINUTES * 60 - 1, focusing=True)
+    assert not care.due(0) and not care.due(0, focusing=False)
+    assert not care.due(care.AWAY_MINUTES * 60, focusing=True)
+    assert not care.due(0, focusing=True, busy=True)
 
 
 def test_idle_seconds_is_never_negative():

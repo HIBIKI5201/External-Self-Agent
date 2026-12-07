@@ -27,6 +27,7 @@ def _cat():
 
 def test_away_skips_the_turn_and_schedules_the_next():
     cat = _cat()
+    cat.pomo = {"mode": "focus", "paused": False}
     with patch.object(care, "idle_seconds", lambda: care.AWAY_MINUTES * 60 + 5):
         cat._care()
     assert cat.lines == [] and len(cat.root.later) == 1
@@ -34,11 +35,37 @@ def test_away_skips_the_turn_and_schedules_the_next():
 
 def test_present_says_one_line_without_waking_the_voice():
     cat = _cat()
+    cat.pomo = {"mode": "focus", "paused": False}
     with patch.object(care, "idle_seconds", lambda: 30):
         cat._care()
     assert len(cat.lines) == 1 and len(cat.root.later) == 1
     text, kw = cat.lines[0]
     assert kw["source"] == "care" and kw["wake_voice"] is False
+
+
+def test_idle_skips_the_turn_and_schedules_the_next():
+    for pomo in ({}, {"mode": "idle", "paused": False}):
+        cat = _cat()
+        cat.pomo = pomo
+        with patch.object(care, "idle_seconds", lambda: 30):
+            cat._care()
+        assert cat.lines == [] and len(cat.root.later) == 1
+
+
+def test_break_skips_the_turn_and_schedules_the_next():
+    cat = _cat()
+    cat.pomo = {"mode": "break", "paused": False}
+    with patch.object(care, "idle_seconds", lambda: 30):
+        cat._care()
+    assert cat.lines == [] and len(cat.root.later) == 1
+
+
+def test_paused_focus_skips_the_turn_and_schedules_the_next():
+    cat = _cat()
+    cat.pomo = {"mode": "focus", "paused": True}
+    with patch.object(care, "idle_seconds", lambda: 30):
+        cat._care()
+    assert cat.lines == [] and len(cat.root.later) == 1
 
 
 def test_speak_asks_the_server_not_to_start_the_engine():
