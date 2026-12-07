@@ -19,21 +19,24 @@ _LIVE = {}  # (database path, id) -> revision; scoped to this server process
 # Whether a write inside a request means "something already happened" (a correction must then not rerun
 # the request). Every table and settings key is listed; a write to one that is not listed counts as
 # committed and is logged, so a new table or key is never silently treated as nothing done (#236).
-DURABLE_TABLES = {"tasks", "memories", "projects", "handoffs", "linked_items", "reply_feedback", "focus_log"}
+DURABLE_TABLES = {"tasks", "memories", "projects", "handoffs", "linked_items", "reply_feedback", "focus_log", "reminders"}
 SCRATCH_TABLES = {
     "messages",           # the conversation itself; only /clear (DELETE) is durable
     "conversation_jobs",  # this bookkeeping
     "chat_requests",      # replay protection for the window's requests
     "calendar_events",    # a copy of Google Calendar, refilled by every sync
+    "gmail_messages",     # a copy of unread/important Gmail headers, refilled by sync (#318)
+    "google_contacts",    # a copy of Google Contacts, refilled by sync (#321)
 }
-DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
+DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
                     "companion_day", "companion_today", "memory_declined", "profile_hidden", "profile_fixed"}
 DURABLE_SETTING_PREFIXES = ("snooze:", "task_context_corrections:")
 SCRATCH_SETTINGS = {"pending_focus", "pending_feature", "active_offer", "last_advice", "task_context_draft",
                     "messages_last_id", "bgm_sync", "calendar_list", "calendar_sync", "google_state", "google_last_sync",
-                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at"}
-SCRATCH_SETTING_PREFIXES = ("linked:", "google_")
+                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at",
+                    "gmail_last_sync", "gmail_last_error", "contacts_last_sync"}
+SCRATCH_SETTING_PREFIXES = ("linked:", "google_", "handoff_provider:")
 _WRITE = re.compile(r"^(INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+[\"`\[]?(\w+)", re.I)
 _SETTING_KEY = re.compile(r"(?:VALUES\s*\(\s*|\bkey\s*=\s*)'((?:[^']|'')*)'", re.I)
 ID = re.compile(r"[A-Za-z0-9_-]{16,80}")
@@ -363,17 +366,17 @@ def resume(message, cfg, run):
 
 
 def _model_unready(error, cfg):
-    """Whether the request failed because Ollama or the model was not there, judged by the failure itself
-    (the model may be ready by the time it is checked again)."""
+    """Whether the request failed because Gemini CLI was unavailable or offline."""
     import llm
     if error:
-        return llm.CONNECT_ERROR in error or "が見つかりません" in error
+        return (llm.CONNECT_ERROR in error or "接続できません" in error
+                or "見つかりません" in error or "オフライン" in error)
     return not llm.status(cfg).get("model")
 
 
 def waiting_note(reason=""):
     """What the screen says when a message waits for the model (#192): why, and that it will be answered."""
-    when = "Ollama が起動したら" if "接続できません" in reason else "モデルの準備ができたら"
+    when = "オンラインに戻ったら" if ("接続できません" in reason or "オフライン" in reason) else "モデルの準備ができたら"
     return (reason + "\n" if reason else "") + f"この発言は残しておいて、{when}自動で返事するね。"
 
 
@@ -382,7 +385,7 @@ def stopped_reply(reason=""):
     time limit, #190/#198) is said as it is: the conversation stopped before any task change, so it does
     not ask to check the tasks."""
     if reason:
-        when = "Ollama が起動したら、" if "接続できません" in reason else ""
+        when = "ネット接続を確認してから、" if ("接続できません" in reason or "オフライン" in reason) else ""
         return f"{reason}\nこの発言にはまだ返事できていないよ。{when}もう一度送ってね。"
     return "処理を完了できませんでした。自動再実行はせず、履歴とタスクを確認してください。"
 

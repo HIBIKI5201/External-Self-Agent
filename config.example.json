@@ -1,14 +1,12 @@
 {
   "port": 8765,
-  "ollama_url": "http://127.0.0.1:11434",
-  "model": "qwen3:8b",
-  "keep_alive": "5m",
-  "num_ctx": 8192,
-  "history_tokens": 2000,
-  "local_pipeline": {
-    "router": {"model": null, "timeout_seconds": 30},
-    "reply": {"model": null, "timeout_seconds": 30},
-    "tools": {"model": null, "timeout_seconds": 30}
+  "history_tokens": 4000,
+  "gemini": {
+    "command": "gemini",
+    "model": "auto",
+    "timeout_seconds": 90,
+    "retry_seconds": 30,
+    "approval_mode": "plan"
   },
   "natural_action_replies": true,
   "llm_log": true,
@@ -34,7 +32,6 @@
   "linked_todos": [],
   "default_folder": "C:\\ESAgent\\workspace",
   "edge_path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  "think_router": false,
   "bgm": [
     {
       "title": "Lofi Girl ライブ（YouTube ウィンドウ向け）",
@@ -51,6 +48,13 @@
   "listen_silence_ms": 1200,
   "listen_incomplete_ms": 3000,
   "listen_merge_ms": 15000,
+  "listen_wake_delay_ms": 1500,
+  "listen_wake_idle_ms": 60000,
   "listen_min_confidence": 0.5,
-  "listen_corrections": {"Warframe": ["ウォーフレーム", "四フレーム", "五フレーム"]}
+  "listen_corrections": {"Warframe": ["ウォーフレーム", "四フレーム", "五フレーム"]},
+  "whisper_url": "http://127.0.0.1:8178",
+  "whisper_server_path": "",
+  "whisper_model_path": "",
+  "whisper_use_gpu": true,
+  "whisper_idle_minutes": 15
 }

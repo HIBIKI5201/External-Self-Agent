@@ -1,12 +1,13 @@
-"""Es's caring lines on the desktop cat (#140): one every 15-25 minutes, a different kind each time.
+"""Es's caring lines on the desktop cat (#140): one every 15-25 minutes while the focus timer
+is running (#345), a different kind each time.
 
 Each kind has its own hours: 「ごはん食べた？」 only around meals, 「もう遅いね」 only late at night. The
 kind never repeats the one before, so the user does not hear the same worry twice in a row.
 
-Nothing is said while the user is away from the PC (#284): with no keyboard or mouse input for
-AWAY_MINUTES the turn is skipped, not saved for later, so coming back brings at most one line, at the
-next turn. Left alone for days, the cat used to talk every 20 minutes to an empty room (and start the
-VOICEVOX engine each time).
+Nothing is said while idle, on a break, paused (#345), or while the user is away from the PC (#284):
+with no keyboard or mouse input for AWAY_MINUTES the turn is skipped, not saved for later, so coming
+back brings at most one line, at the next turn. Left alone for days, the cat used to talk every 20
+minutes to an empty room (and start the VOICEVOX engine each time).
 """
 import ctypes
 import random
@@ -74,6 +75,7 @@ def idle_seconds():
 
 
 def due(idle, focusing=False, busy=False):
-    """Whether this turn's caring line is said: not while focusing, while a question or another bubble is
-    up, or while the user is away (`idle` seconds without input, #284). A skipped turn is simply lost."""
-    return not (focusing or busy or idle >= AWAY_MINUTES * 60)
+    """Whether this turn's caring line is said: only while the focus timer is running
+    (not paused, #345), and not while a question or another bubble is up or while the user
+    is away (`idle` seconds without input, #284). A skipped turn is simply lost."""
+    return bool(focusing) and not (busy or idle >= AWAY_MINUTES * 60)
