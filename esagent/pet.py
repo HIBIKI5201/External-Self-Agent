@@ -494,9 +494,9 @@ class Pet:
         self.hovering = False
 
     def _care(self):
-        """A caring line every 15-25 minutes (#140). Not while focusing or asking something: the cat sleeps
-        then, and a question on screen must not be covered. Not while the user is away either (#284), and
-        the voice is not worth starting a stopped VOICEVOX engine for."""
+        """A caring line every 15-25 minutes (#140), only while the focus timer is running and not
+        paused (#345). A question on screen must not be covered, not while the user is away
+        either (#284), and the voice is not worth starting a stopped VOICEVOX engine for."""
         self.root.after(care.delay_seconds() * 1000, self._care)
         focusing = self.pomo.get("mode") == "focus" and not self.pomo.get("paused")
         if not care.due(care.idle_seconds(), focusing, busy=bool(self.asking or self.bubble)):
