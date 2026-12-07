@@ -28,7 +28,7 @@ SCRATCH_TABLES = {
     "gmail_messages",     # a copy of unread/important Gmail headers, refilled by sync (#318)
     "google_contacts",    # a copy of Google Contacts, refilled by sync (#321)
 }
-DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
+DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
                     "companion_day", "companion_today", "memory_declined"}
 DURABLE_SETTING_PREFIXES = ("snooze:", "task_context_corrections:")
