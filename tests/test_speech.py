@@ -1,4 +1,5 @@
 """Offline tests for esagent/speech.py (#341)."""
+import ctypes
 import http.server
 import io
 import json
@@ -7,7 +8,10 @@ import struct
 import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
+import unittest.mock
 import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,6 +60,7 @@ class SpeechTest(unittest.TestCase):
         db.init()
         speech.stop_worker()
         speech.stop_engine()
+        speech._stop_evt.clear()
         speech._state.update(engine="off", device="", mic="", error="", status_line="",
                              last_text="", last_speech=0.0, pending_wake=False, listening=False)
 
@@ -159,6 +164,273 @@ class SpeechTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_winmm_read_frames_fifo_wraparound(self):
+        cap = speech.WinMMCapture.__new__(speech.WinMMCapture)
+        cap.num_buffers = 6
+        cap._closed = False
+        cap._hwi = ctypes.c_void_p(1)
+        cap._event = 2
+        cap._next_idx = 4
+        cap._k32 = types.SimpleNamespace(WaitForSingleObject=lambda ev, ms: 0)
+        readded = []
+        cap._winmm = types.SimpleNamespace(
+            waveInAddBuffer=lambda hwi, hdr_ref, sz: readded.append(1) or 0
+        )
+        cap._buffers = []
+        cap._headers = []
+        done_indices = {4, 5, 0, 1}
+        for i in range(6):
+            payload = f"buf{i}".encode("ascii")
+            buf = ctypes.create_string_buffer(payload, len(payload))
+            hdr = speech._WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = len(payload)
+            hdr.dwBytesRecorded = len(payload) if i in done_indices else 0
+            hdr.dwFlags = speech.WinMMCapture._WHDR_DONE if i in done_indices else 0
+            cap._buffers.append(buf)
+            cap._headers.append(hdr)
+
+        chunks = cap.read_frames(timeout_ms=10)
+        self.assertEqual(chunks, [b"buf4", b"buf5", b"buf0", b"buf1"])
+        self.assertEqual(cap._next_idx, 2)
+        self.assertEqual(len(readded), 4)
+        for i in done_indices:
+            self.assertEqual(cap._headers[i].dwFlags, 0)
+            self.assertEqual(cap._headers[i].dwBytesRecorded, 0)
+
+    def test_capture_loop_not_blocked_by_slow_transcription(self):
+        db.set_setting("speech", json.dumps({"backend": "local", "mode": "active", "use_gpu": False}))
+        loud = _make_frame(6000)
+        quiet = _make_frame(5)
+        batch = [quiet, quiet] + [loud] * 6 + [quiet] * 25
+        read_after_utterance = threading.Event()
+        transcribe_started = threading.Event()
+        allow_finish = threading.Event()
+        dispatched = threading.Event()
+        got = []
+
+        class _FakeCap:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self):
+                pass
+
+            def read_frames(self, timeout_ms=200):
+                self.calls += 1
+                if self.calls == 1:
+                    return batch
+                if self.calls >= 3:
+                    read_after_utterance.set()
+                time.sleep(0.02)
+                return [quiet]
+
+            def close(self):
+                pass
+
+        def slow_transcribe(wav_bytes, cfg, timeout=30):
+            transcribe_started.set()
+            allow_finish.wait(timeout=3.0)
+            return "非同期認識テスト"
+
+        def on_text(text):
+            got.append(text)
+            dispatched.set()
+
+        cfg = {"listen_silence_ms": 300}
+        speech.configure(cfg, on_transcript=on_text)
+        with unittest.mock.patch.object(speech, "_capture_factory", _FakeCap), \
+                unittest.mock.patch.object(speech, "transcribe_wav", slow_transcribe), \
+                unittest.mock.patch.object(speech, "ensure_engine", lambda c: "http://127.0.0.1:8178"):
+            speech.start_worker(cfg)
+            try:
+                self.assertTrue(transcribe_started.wait(timeout=2.0))
+                # Capture thread must keep reading frames while transcription is still blocked
+                self.assertTrue(read_after_utterance.wait(timeout=2.0))
+                allow_finish.set()
+                self.assertTrue(dispatched.wait(timeout=2.0))
+                self.assertEqual(got, ["非同期認識テスト"])
+            finally:
+                allow_finish.set()
+                speech.stop_worker()
+
+    def test_update_local_triggers_prewarm_and_status_line(self):
+        srv_bin = os.path.join(self.tmp.name, "whisper-server.exe")
+        mdl_bin = os.path.join(self.tmp.name, "model.bin")
+        with open(srv_bin, "wb") as f:
+            f.write(b"x")
+        with open(mdl_bin, "wb") as f:
+            f.write(b"x")
+
+        class _QuietCap:
+            def open(self):
+                pass
+
+            def read_frames(self, timeout_ms=200):
+                time.sleep(0.02)
+                return []
+
+            def close(self):
+                pass
+
+        seen_statuses = []
+        ready_gate = threading.Event()
+        starting_seen = threading.Event()
+        ready_seen = threading.Event()
+
+        def on_ev(kind, payload):
+            if kind == "speech":
+                line = payload.get("status_line", "")
+                seen_statuses.append(line)
+                if "起動中" in line:
+                    starting_seen.set()
+                if "準備完了" in line:
+                    ready_seen.set()
+
+        class _DummyProc:
+            _handle = 0
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_alive(url):
+            return ready_gate.is_set()
+
+        cfg = {"whisper_server_path": srv_bin, "whisper_model_path": mdl_bin}
+        speech.configure(cfg, on_event=on_ev)
+        with unittest.mock.patch.object(speech, "_capture_factory", _QuietCap), \
+                unittest.mock.patch.object(speech, "_alive", fake_alive), \
+                unittest.mock.patch.object(speech, "_bind_to_us", lambda p: None), \
+                unittest.mock.patch.object(speech.subprocess, "Popen", lambda *a, **kw: _DummyProc()):
+            try:
+                speech.update(cfg, backend="local", mode="active", use_gpu=False)
+                self.assertTrue(starting_seen.wait(timeout=2.0), seen_statuses)
+                self.assertEqual(speech._state["engine"], "starting")
+                ready_gate.set()
+                self.assertTrue(ready_seen.wait(timeout=2.0), seen_statuses)
+                self.assertEqual(speech._state["engine"], "ready")
+            finally:
+                ready_gate.set()
+                speech.stop_worker()
+                speech.stop_engine()
+
+    def test_ensure_engine_stderr_log_and_gpu_timeout_fallback_to_cpu(self):
+        srv_bin = os.path.join(self.tmp.name, "whisper-server.exe")
+        mdl_bin = os.path.join(self.tmp.name, "model.bin")
+        with open(srv_bin, "wb") as f:
+            f.write(b"x")
+        with open(mdl_bin, "wb") as f:
+            f.write(b"x")
+        db.set_setting("speech", json.dumps({"backend": "local", "mode": "active", "use_gpu": True}))
+
+        launched_cmds = []
+
+        class _DummyProc:
+            _handle = 0
+
+            def __init__(self, stderr_stream):
+                self._stderr = stderr_stream
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(cmd, **kw):
+            launched_cmds.append(list(cmd))
+            stderr_stream = kw.get("stderr")
+            if "--no-gpu" not in cmd and stderr_stream and hasattr(stderr_stream, "write"):
+                stderr_stream.write(b"CUDA initialization failed: out of memory\n")
+                stderr_stream.flush()
+            return _DummyProc(stderr_stream)
+
+        def fake_alive(url):
+            # Only becomes alive after CPU fallback (--no-gpu) has been launched
+            return any("--no-gpu" in c for c in launched_cmds)
+
+        cfg = {"whisper_server_path": srv_bin, "whisper_model_path": mdl_bin, "whisper_threads": 3}
+        with unittest.mock.patch.object(speech, "START_WAIT", 0.12), \
+                unittest.mock.patch.object(speech, "_alive", fake_alive), \
+                unittest.mock.patch.object(speech, "_bind_to_us", lambda p: None), \
+                unittest.mock.patch.object(speech.subprocess, "Popen", fake_popen):
+            try:
+                url = speech.ensure_engine(cfg)
+                self.assertEqual(url, speech.DEFAULT_URL)
+                self.assertEqual(speech._state["engine"], "ready")
+                self.assertEqual(speech._state["device"], "cpu")
+                self.assertEqual(len(launched_cmds), 2)
+                self.assertNotIn("--no-gpu", launched_cmds[0])
+                self.assertIn("--no-gpu", launched_cmds[1])
+                self.assertIn("-t", launched_cmds[1])
+                self.assertIn("3", launched_cmds[1])
+                log_path = speech._stderr_log_path()
+                self.assertTrue(os.path.isfile(log_path))
+                with open(log_path, encoding="utf-8") as f:
+                    self.assertIn("CUDA initialization failed", f.read())
+            finally:
+                speech.stop_engine()
+
+
+def _run_case(method_name):
+    case = SpeechTest(method_name)
+    case.setUp()
+    try:
+        getattr(case, method_name)()
+    finally:
+        case.tearDown()
+
+
+def test_wake_and_hallucination_filters():
+    _run_case("test_wake_and_hallucination_filters")
+
+
+def test_echo_and_corrections():
+    _run_case("test_echo_and_corrections")
+
+
+def test_list_and_resolve_mics():
+    _run_case("test_list_and_resolve_mics")
+
+
+def test_vad_detects_utterance_and_builds_wav():
+    _run_case("test_vad_detects_utterance_and_builds_wav")
+
+
+def test_transcribe_and_handle_utterance_with_mock_server():
+    _run_case("test_transcribe_and_handle_utterance_with_mock_server")
+
+
+def test_winmm_read_frames_fifo_wraparound():
+    _run_case("test_winmm_read_frames_fifo_wraparound")
+
+
+def test_capture_loop_not_blocked_by_slow_transcription():
+    _run_case("test_capture_loop_not_blocked_by_slow_transcription")
+
+
+def test_update_local_triggers_prewarm_and_status_line():
+    _run_case("test_update_local_triggers_prewarm_and_status_line")
+
+
+def test_ensure_engine_stderr_log_and_gpu_timeout_fallback_to_cpu():
+    _run_case("test_ensure_engine_stderr_log_and_gpu_timeout_fallback_to_cpu")
 
 
 if __name__ == "__main__":

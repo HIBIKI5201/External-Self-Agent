@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import struct
 import subprocess
@@ -330,9 +331,11 @@ class WinMMCapture:
         self._event = None
         self._buffers = []
         self._headers = []
+        self._next_idx = 0
         self._closed = False
 
     def open(self):
+        self._next_idx = 0
         self._k32.CreateEventW.restype = ctypes.c_void_p
         self._event = self._k32.CreateEventW(None, False, False, None)
         if not self._event:
@@ -358,13 +361,19 @@ class WinMMCapture:
             self.close()
             raise SpeechError(f"マイクを開けませんでした（winmm error {res}）。Windows の入力デバイスを確認してください。")
 
-        for _ in range(self.num_buffers):
+        for idx in range(self.num_buffers):
             buf = ctypes.create_string_buffer(FRAME_BYTES)
             hdr = _WAVEHDR()
             hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
             hdr.dwBufferLength = FRAME_BYTES
-            self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
-            self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            res = self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            if res != 0:
+                self.close()
+                raise SpeechError(f"マイクバッファを準備できませんでした（winmm error {res}）。")
+            res = self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            if res != 0:
+                self.close()
+                raise SpeechError(f"マイクバッファを登録できませんでした（winmm error {res}）。")
             self._buffers.append(buf)
             self._headers.append(hdr)
 
@@ -374,19 +383,29 @@ class WinMMCapture:
             raise SpeechError(f"録音を開始できませんでした（winmm error {res}）。")
 
     def read_frames(self, timeout_ms=200):
-        """Wait for completed buffers and return a list of raw PCM byte chunks."""
+        """Wait for completed buffers and return raw PCM byte chunks in strict FIFO order."""
         if self._closed or not self._event:
             return []
         self._k32.WaitForSingleObject(ctypes.c_void_p(self._event), ctypes.c_uint32(timeout_ms))
+        n = len(self._headers)
+        if n == 0:
+            return []
         out = []
-        for buf, hdr in zip(self._buffers, self._headers):
-            if hdr.dwFlags & self._WHDR_DONE:
-                if hdr.dwBytesRecorded > 0:
-                    out.append(buf.raw[:hdr.dwBytesRecorded])
-                hdr.dwBytesRecorded = 0
-                hdr.dwFlags &= ~self._WHDR_DONE
-                if not self._closed:
-                    self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        for _ in range(n):
+            idx = self._next_idx
+            hdr = self._headers[idx]
+            if not (hdr.dwFlags & self._WHDR_DONE):
+                break
+            buf = self._buffers[idx]
+            if hdr.dwBytesRecorded > 0:
+                out.append(buf.raw[:hdr.dwBytesRecorded])
+            hdr.dwBytesRecorded = 0
+            hdr.dwFlags &= ~self._WHDR_DONE
+            if not self._closed:
+                res = self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                if res != 0:
+                    log.warning("speech: waveInAddBuffer failed (err=%s, idx=%s)", res, idx)
+            self._next_idx = (idx + 1) % n
         return out
 
     def close(self):
@@ -420,13 +439,22 @@ class SpeechError(Exception):
 
 
 _lock = threading.RLock()
+_engine_lock = threading.Lock()
+_pending_lock = threading.Lock()
 _proc = None
+_stderr_file = None
 _job = None
 _worker = None
+_transcribe_worker = None
+_prewarm_worker = None
+_utterance_q = None
 _stop_evt = threading.Event()
 _cfg_ref = None
 _hooks = {"on_transcript": None, "on_event": None}
 _capture_factory = WinMMCapture
+_pending_wake_until = 0.0
+_active_since = 0.0
+UTTERANCE_QUEUE_MAX = 4
 _state = {
     "engine": "off",       # off | starting | ready | missing | error
     "device": "",          # gpu | cpu | ""
@@ -518,8 +546,44 @@ def _bind_to_us(proc):
         log.warning("speech: could not tie whisper-server to job object; stopped on exit instead")
 
 
+def _stderr_log_path():
+    return os.path.join(os.path.dirname(db.DB_PATH), "whisper-server.log")
+
+
+def _close_stderr():
+    global _stderr_file
+    if _stderr_file is not None:
+        try:
+            _stderr_file.close()
+        except Exception:
+            pass
+        _stderr_file = None
+
+
+def _read_stderr_tail(max_lines=10):
+    path = _stderr_log_path()
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [line.rstrip("\r\n") for line in f if line.strip()]
+        return "\n".join(lines[-max_lines:])
+    except Exception:
+        return ""
+
+
+def _cpu_threads(cfg):
+    val = (cfg or {}).get("whisper_threads")
+    if val:
+        try:
+            return max(1, int(val))
+        except (TypeError, ValueError):
+            pass
+    return max(1, min(8, (os.cpu_count() or 4) // 2))
+
+
 def _launch_engine(cfg, gpu):
-    global _proc
+    global _proc, _stderr_file
     sp = server_path(cfg)
     mp = model_path(cfg)
     url = _whisper_url(cfg)
@@ -534,18 +598,42 @@ def _launch_engine(cfg, gpu):
         "-l", "ja",
     ]
     if not gpu:
-        cmd.append("--no-gpu")
+        cmd.extend(["--no-gpu", "-t", str(_cpu_threads(cfg))])
     log.info("speech: starting whisper-server (%s): %s", "GPU" if gpu else "CPU", sp)
-    _proc = subprocess.Popen(
-        cmd,
-        cwd=os.path.dirname(sp),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=NO_WINDOW if os.name == "nt" else 0,
-    )
+    _close_stderr()
+    log_path = _stderr_log_path()
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        mode = "wb" if os.path.isfile(log_path) and os.path.getsize(log_path) > 256 * 1024 else "ab"
+        _stderr_file = open(log_path, mode)
+        _stderr_file.write(f"--- whisper-server ({'GPU' if gpu else 'CPU'}) ---\n".encode("utf-8"))
+        _stderr_file.flush()
+    except Exception:
+        _close_stderr()
+    try:
+        _proc = subprocess.Popen(
+            cmd,
+            cwd=os.path.dirname(sp),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=_stderr_file if _stderr_file is not None else subprocess.DEVNULL,
+            creationflags=NO_WINDOW if os.name == "nt" else 0,
+        )
+    except Exception:
+        _close_stderr()
+        raise
     _bind_to_us(_proc)
     _state.update(device="gpu" if gpu else "cpu", last_speech=time.time())
+
+
+def _notify_engine_ready():
+    line = _state.get("status_line") or ""
+    if not line or line.startswith("音声認識エンジン"):
+        mode = settings()["mode"]
+        if mode == "wake":
+            _set_line("「Es」待機中…（準備完了）")
+        elif mode == "active":
+            _set_line("聞いています…（準備完了）")
 
 
 def ensure_engine(cfg):
@@ -554,41 +642,65 @@ def ensure_engine(cfg):
     if _alive(url):
         _state["engine"] = "ready"
         return url
-    inst = installed(cfg)
-    if not inst["server"]:
-        _state["engine"] = "missing"
-        raise SpeechError(f"whisper-server.exe が見つかりません（{inst['server_path']}）。tools/setup_whisper.ps1 を実行してください。")
-    if not inst["model"]:
-        _state["engine"] = "missing"
-        raise SpeechError(f"Whisper モデルが見つかりません（{inst['model_path']}）。tools/setup_whisper.ps1 を実行してください。")
-
-    s = settings()
-    gpu = bool(s.get("use_gpu", cfg.get("whisper_use_gpu", True)))
-    with _lock:
-        if _proc is None or _proc.poll() is not None:
-            _launch_engine(cfg, gpu)
-    _state["engine"] = "starting"
-    deadline = time.time() + START_WAIT
-    while time.time() < deadline:
-        if _stop_evt.is_set():
-            raise SpeechError("音声認識が停止されました。")
-        with _lock:
-            dead = _proc is not None and _proc.poll() is not None
-        if dead:
-            if _state.get("device") == "gpu":
-                with _lock:
-                    if _proc is not None and _proc.poll() is not None and _state.get("device") == "gpu":
-                        log.warning("speech: whisper-server failed on GPU; falling back to CPU")
-                        _launch_engine(cfg, False)
-                continue
-            _state["engine"] = "error"
-            raise SpeechError("whisper-server が起動直後に終了しました。")
+    with _engine_lock:
         if _alive(url):
             _state["engine"] = "ready"
             return url
-        time.sleep(0.4)
-    _state["engine"] = "error"
-    raise SpeechError("whisper-server の起動がタイムアウトしました。")
+        inst = installed(cfg)
+        if not inst["server"]:
+            _state["engine"] = "missing"
+            raise SpeechError(f"whisper-server.exe が見つかりません（{inst['server_path']}）。tools/setup_whisper.ps1 を実行してください。")
+        if not inst["model"]:
+            _state["engine"] = "missing"
+            raise SpeechError(f"Whisper モデルが見つかりません（{inst['model_path']}）。tools/setup_whisper.ps1 を実行してください。")
+
+        s = settings()
+        gpu = bool(s.get("use_gpu", cfg.get("whisper_use_gpu", True)))
+        _state["engine"] = "starting"
+        _set_line("音声認識エンジンを起動中…（初回は数秒かかります）")
+        with _lock:
+            if _proc is None or _proc.poll() is not None:
+                _launch_engine(cfg, gpu)
+        deadline = time.time() + START_WAIT
+        while True:
+            if _stop_evt.is_set():
+                raise SpeechError("音声認識が停止されました。")
+            if _alive(url):
+                _state["engine"] = "ready"
+                _notify_engine_ready()
+                return url
+            with _lock:
+                dead = _proc is not None and _proc.poll() is not None
+            timed_out = time.time() >= deadline
+            if dead or timed_out:
+                _close_stderr()
+                tail = _read_stderr_tail()
+                if _state.get("device") == "gpu":
+                    if tail:
+                        log.warning("speech: whisper-server GPU stderr:\n%s", tail)
+                    log.warning(
+                        "speech: whisper-server %s on GPU; falling back to CPU",
+                        "timed out" if timed_out else "failed",
+                    )
+                    if timed_out:
+                        stop_engine()
+                    with _lock:
+                        if _proc is None or _proc.poll() is not None:
+                            _launch_engine(cfg, False)
+                    _state["engine"] = "starting"
+                    deadline = time.time() + START_WAIT
+                    continue
+                if tail:
+                    log.warning("speech: whisper-server CPU stderr:\n%s", tail)
+                if timed_out:
+                    stop_engine()
+                _state["engine"] = "error"
+                raise SpeechError(
+                    "whisper-server の起動がタイムアウトしました。"
+                    if timed_out
+                    else "whisper-server が起動直後に終了しました。"
+                )
+            time.sleep(min(0.4, max(0.05, deadline - time.time())))
 
 
 def stop_engine():
@@ -602,6 +714,7 @@ def stop_engine():
             proc.wait(5)
         except subprocess.TimeoutExpired:
             proc.kill()
+    _close_stderr()
     if proc:
         _state.update(engine="off", device="")
         log.info("speech: stopped whisper-server (VRAM released)")
@@ -744,26 +857,80 @@ def update(cfg, backend=None, mode=None, use_gpu=None, mic_name=None):
 
 # ---- resident capture + VAD + wake/active state machine -------------------------------------
 
-def start_worker(cfg=None):
-    global _worker, _cfg_ref
+def _prewarm_engine(cfg):
+    if _stop_evt.is_set():
+        return
+    try:
+        ensure_engine(cfg)
+    except Exception as e:
+        if not _stop_evt.is_set():
+            _state["error"] = str(e)
+            _set_line(str(e))
+            log.warning("speech: prewarm failed: %s", e)
+
+
+def start_prewarm(cfg=None):
+    global _prewarm_worker, _cfg_ref
     if cfg is not None:
         _cfg_ref = cfg
     with _lock:
-        if _worker and _worker.is_alive():
+        if _state.get("engine") == "ready":
             return
+        if _prewarm_worker and _prewarm_worker.is_alive():
+            return
+        _prewarm_worker = threading.Thread(
+            target=_prewarm_engine,
+            args=(_cfg_ref or {},),
+            name="speech-prewarm",
+            daemon=True,
+        )
+        _prewarm_worker.start()
+
+
+def start_worker(cfg=None):
+    global _worker, _transcribe_worker, _utterance_q, _cfg_ref
+    if cfg is not None:
+        _cfg_ref = cfg
+    with _lock:
         _stop_evt.clear()
-        _worker = threading.Thread(target=_loop, args=(_cfg_ref or {},), name="speech-local", daemon=True)
-        _worker.start()
+        if _utterance_q is None:
+            _utterance_q = queue.Queue(maxsize=UTTERANCE_QUEUE_MAX)
+        if not (_worker and _worker.is_alive()):
+            _worker = threading.Thread(target=_loop, args=(_cfg_ref or {},), name="speech-local", daemon=True)
+            _worker.start()
+        if not (_transcribe_worker and _transcribe_worker.is_alive()):
+            _transcribe_worker = threading.Thread(
+                target=_transcribe_loop,
+                args=(_utterance_q,),
+                name="speech-transcribe",
+                daemon=True,
+            )
+            _transcribe_worker.start()
+    start_prewarm(_cfg_ref or {})
 
 
 def stop_worker():
-    global _worker
+    global _worker, _transcribe_worker, _prewarm_worker, _utterance_q
     _stop_evt.set()
     with _lock:
-        w = _worker
-        _worker = None
-    if w and w.is_alive() and w is not threading.current_thread():
-        w.join(timeout=2.0)
+        w, _worker = _worker, None
+        tw, _transcribe_worker = _transcribe_worker, None
+        pw, _prewarm_worker = _prewarm_worker, None
+        q, _utterance_q = _utterance_q, None
+    if q is not None:
+        try:
+            q.put_nowait(None)
+        except queue.Full:
+            try:
+                q.get_nowait()
+                q.put_nowait(None)
+            except Exception:
+                pass
+    cur = threading.current_thread()
+    for t in (w, tw, pw):
+        if t and t.is_alive() and t is not cur:
+            t.join(timeout=2.0)
+    _clear_pending()
     _state["listening"] = False
 
 
@@ -783,14 +950,65 @@ def _switch_mode(new_mode):
     return s
 
 
+def _get_pending():
+    with _pending_lock:
+        return _pending_wake_until
+
+
+def _set_pending(until):
+    global _pending_wake_until
+    with _pending_lock:
+        _pending_wake_until = float(until or 0.0)
+
+
+def _clear_pending():
+    global _pending_wake_until
+    with _pending_lock:
+        _pending_wake_until = 0.0
+
+
+def _enqueue_utterance(pcm, cfg, wake_delay_s):
+    q = _utterance_q
+    if q is None:
+        return
+    item = (pcm, cfg, wake_delay_s)
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        log.warning("speech: utterance queue full; dropped oldest")
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
+
+
+def _transcribe_loop(q):
+    global _active_since
+    while not _stop_evt.is_set():
+        try:
+            item = q.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if item is None:
+            break
+        pcm, cfg, wake_delay_s = item
+        _handle_utterance(pcm, cfg, wake_delay_s, _set_pending)
+        _active_since = time.time()
+
+
 def _loop(cfg):
+    global _active_since
     vad = EnergyVad(silence_ms=min(1000, int(cfg.get("listen_silence_ms", 1200))))
     wake_delay_s = max(0.3, int(cfg.get("listen_wake_delay_ms", 1500)) / 1000.0)
     wake_idle_s = max(0.0, int(cfg.get("listen_wake_idle_ms", 60000)) / 1000.0)
     idle_vram_s = max(60.0, float(cfg.get("whisper_idle_minutes", 15)) * 60.0)
 
-    pending_wake_until = 0.0
-    active_since = time.time()
+    _clear_pending()
+    _active_since = time.time()
     # Keep track of whether the user originally wanted wake standby so idle returns to wake
     return_to_wake = settings()["mode"] == "wake"
 
@@ -821,18 +1039,19 @@ def _loop(cfg):
 
             now = time.time()
             # 1) Confirm pending wake after false-trigger delay if silence held
-            if pending_wake_until and now >= pending_wake_until:
-                pending_wake_until = 0.0
+            pending = _get_pending()
+            if pending and now >= pending:
+                _clear_pending()
                 _state["pending_wake"] = False
                 if mode == "wake":
                     _switch_mode("active")
-                    active_since = now
+                    _active_since = now
                     _set_line("聞いています…")
                     _emit("pet_say", text="なあに？")
                     log.info("speech: wake confirmed -> active")
 
             # 2) Auto-return from active to wake after idle timeout
-            if mode == "active" and return_to_wake and wake_idle_s > 0 and (now - active_since) >= wake_idle_s:
+            if mode == "active" and return_to_wake and wake_idle_s > 0 and (now - _active_since) >= wake_idle_s:
                 _switch_mode("wake")
                 _set_line("「Es」待機中…")
                 log.info("speech: active idle -> wake")
@@ -847,33 +1066,24 @@ def _loop(cfg):
                     break
                 ev, pcm = vad.feed(frame)
                 if ev == "start":
-                    if pending_wake_until:
+                    if _get_pending():
                         # Another word followed "Es" during delay -> cancel wake!
-                        pending_wake_until = 0.0
+                        _clear_pending()
                         _state["pending_wake"] = False
                         _set_line("「Es」待機中…（別の言葉が続いたためキャンセル）")
                         log.info("speech: pending wake cancelled by continued speech")
                     if settings()["mode"] == "active":
-                        active_since = time.time()
+                        _active_since = time.time()
                         _emit("pet_hearing")
                 elif ev == "end" and pcm:
-                    active_since = time.time()
-                    _handle_utterance(pcm, cfg, wake_delay_s, lambda until: _set_pending(until))
-                    if _pending_holder[0]:
-                        pending_wake_until = _pending_holder[0]
-                        _pending_holder[0] = 0.0
+                    _active_since = time.time()
+                    _enqueue_utterance(pcm, cfg, wake_delay_s)
     finally:
         cap.close()
         _state["listening"] = False
         _state["pending_wake"] = False
+        _clear_pending()
         log.info("speech: local capture stopped")
-
-
-_pending_holder = [0.0]
-
-
-def _set_pending(until):
-    _pending_holder[0] = until
 
 
 def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
