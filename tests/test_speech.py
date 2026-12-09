@@ -242,7 +242,7 @@ class SpeechTest(unittest.TestCase):
         speech.configure(cfg, on_transcript=on_text)
         with unittest.mock.patch.object(speech, "_capture_factory", _FakeCap), \
                 unittest.mock.patch.object(speech, "transcribe_wav", slow_transcribe), \
-                unittest.mock.patch.object(speech, "ensure_engine", lambda c: "http://127.0.0.1:8178"):
+                unittest.mock.patch.object(speech, "ensure_engine", lambda c, gen=None: "http://127.0.0.1:8178"):
             speech.start_worker(cfg)
             try:
                 self.assertTrue(transcribe_started.wait(timeout=2.0))
@@ -387,6 +387,73 @@ class SpeechTest(unittest.TestCase):
             finally:
                 speech.stop_engine()
 
+    def test_ensure_engine_clears_stale_error_on_ready(self):
+        speech._state.update(engine="off", error="whisper-server の起動がタイムアウトしました。")
+        with unittest.mock.patch.object(speech, "_alive", lambda url: True):
+            url = speech.ensure_engine({})
+        self.assertEqual(url, speech.DEFAULT_URL)
+        self.assertEqual(speech._state["engine"], "ready")
+        self.assertEqual(speech._state["error"], "")
+
+    def test_stale_prewarm_generation_does_not_overwrite_error(self):
+        old_gen = speech._worker_gen
+        speech._worker_gen = old_gen + 1
+        speech._state.update(error="current error", status_line="current line")
+        with unittest.mock.patch.object(speech, "ensure_engine", side_effect=speech.SpeechError("old failure")):
+            speech._prewarm_engine({}, gen=old_gen)
+        self.assertEqual(speech._state["error"], "current error")
+        self.assertEqual(speech._state["status_line"], "current line")
+
+    def test_alive_returns_fast_on_closed_port(self):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        t0 = time.monotonic()
+        alive = speech._alive(f"http://127.0.0.1:{port}")
+        elapsed = time.monotonic() - t0
+        self.assertFalse(alive)
+        self.assertLess(elapsed, 1.0)
+
+    def test_launch_engine_uses_normal_priority_on_windows(self):
+        srv_bin = os.path.join(self.tmp.name, "whisper-server.exe")
+        mdl_bin = os.path.join(self.tmp.name, "model.bin")
+        with open(srv_bin, "wb") as f:
+            f.write(b"x")
+        with open(mdl_bin, "wb") as f:
+            f.write(b"x")
+        captured = {}
+
+        class _DummyProc:
+            _handle = 0
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def fake_popen(cmd, **kw):
+            captured["creationflags"] = kw.get("creationflags")
+            return _DummyProc()
+
+        cfg = {"whisper_server_path": srv_bin, "whisper_model_path": mdl_bin}
+        with unittest.mock.patch.object(speech, "_bind_to_us", lambda p: None), \
+                unittest.mock.patch.object(speech, "promote_process_priority", lambda h=None: None), \
+                unittest.mock.patch.object(speech.subprocess, "Popen", fake_popen):
+            try:
+                speech._launch_engine(cfg, True)
+            finally:
+                speech.stop_engine()
+        expected = (speech.NO_WINDOW | speech.NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
+        self.assertEqual(captured["creationflags"], expected)
+
 
 def _run_case(method_name):
     case = SpeechTest(method_name)
@@ -431,6 +498,22 @@ def test_update_local_triggers_prewarm_and_status_line():
 
 def test_ensure_engine_stderr_log_and_gpu_timeout_fallback_to_cpu():
     _run_case("test_ensure_engine_stderr_log_and_gpu_timeout_fallback_to_cpu")
+
+
+def test_ensure_engine_clears_stale_error_on_ready():
+    _run_case("test_ensure_engine_clears_stale_error_on_ready")
+
+
+def test_stale_prewarm_generation_does_not_overwrite_error():
+    _run_case("test_stale_prewarm_generation_does_not_overwrite_error")
+
+
+def test_alive_returns_fast_on_closed_port():
+    _run_case("test_alive_returns_fast_on_closed_port")
+
+
+def test_launch_engine_uses_normal_priority_on_windows():
+    _run_case("test_launch_engine_uses_normal_priority_on_windows")
 
 
 if __name__ == "__main__":

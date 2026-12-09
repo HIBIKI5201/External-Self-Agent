@@ -19,7 +19,7 @@ $action = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Root\esagent\s
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
-    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
     -Principal $principal -Description 'E.S. Agent (External Self Agent) local server' -Force | Out-Null
