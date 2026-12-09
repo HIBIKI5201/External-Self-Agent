@@ -23,6 +23,9 @@
       "pathPattern": "(^|/)esagent/voice\\.py$"
     },
     {
+      "pathPattern": "(^|/)(esagent/speech\\.py|tests/test_speech\\.py)$"
+    },
+    {
       "pathPattern": "(^|/)(tests/test_voice\\.py|spec/test/voicevox-44\\.md)$"
     },
     {
