@@ -51,6 +51,7 @@ PR ごとに「未リリース」へ追記し、版を上げるときに見出�
 - リポジトリの TODO ファイルから読み取ったタスクを読み取り専用にした。完了・再開は元のファイルだけででき、画面のチェックボックスは押せず、チャット・黒猫・MCP・Google ToDo からの完了には理由を返して元に戻す（#182）。
 
 ### 修正
+- タスクスケジューラ既定の低優先度（`Priority=7`）により `whisper-server.exe` のモデル読み込みが I/O スロットリングされ起動タイムアウトしていた問題を修正した。`install.ps1` に `-Priority 4` を設定し、`server.py` / `whisper-server` 起動時に通常 CPU・I/O・メモリ優先度へ昇格させるほか、`_alive()` のソケット先行チェック、プリウォームの世代管理（`_worker_gen`）、起動成功時の古いエラークリアを追加した（#351）。
 - ローカル音声認識（`esagent/speech.py`）で、ON 時の `whisper-server` 事前ウォームアップ起動と状態通知、録音・推論スレッドのキュー分離、`WinMMCapture._next_idx` による厳密な FIFO バッファ回収、`whisper-server.log` への `stderr` 出力、GPU 起動タイムアウト／失敗時の自動 CPU フォールバックを実装した（#349）。
 - `speech` 設定キーを `conversation_jobs.DURABLE_SETTINGS` に登録し、`test_commit_classification` の失敗を解消した（#346）。
 - Gemini の返事やエラー本文が途中で切れたときにエラーで止まらず Qwen に切り替え、空の返事の後も Gemini を休ませるようにした。Windows のシステム設定のプロキシを使う PC で、オフラインと誤って判断しないようにした（#314）。

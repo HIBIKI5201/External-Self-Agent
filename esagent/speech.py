@@ -18,6 +18,7 @@ import math
 import os
 import queue
 import re
+import socket
 import struct
 import subprocess
 import threading
@@ -46,6 +47,7 @@ DEFAULT_DIR = os.path.join(db.DATA_DIR, "whisper")
 DEFAULT_SERVER = os.path.join(DEFAULT_DIR, "whisper-server.exe")
 DEFAULT_MODEL = os.path.join(DEFAULT_DIR, "ggml-large-v3-turbo-q5_0.bin")
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
+NORMAL_PRIORITY_CLASS = 0x00000020
 START_WAIT = 60         # seconds to wait for whisper-server startup
 
 SETTINGS = {
@@ -452,6 +454,7 @@ _stop_evt = threading.Event()
 _cfg_ref = None
 _hooks = {"on_transcript": None, "on_event": None}
 _capture_factory = WinMMCapture
+_worker_gen = 0
 _pending_wake_until = 0.0
 _active_since = 0.0
 UTTERANCE_QUEUE_MAX = 4
@@ -503,11 +506,44 @@ def _whisper_url(cfg):
     return ((cfg or {}).get("whisper_url") or DEFAULT_URL).rstrip("/")
 
 
-def _alive(url):
+def promote_process_priority(handle=None):
+    """Raise CPU, memory, and I/O priority from Scheduled Task defaults (Priority=7 -> Normal)."""
+    if os.name != "nt":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        nt = ctypes.windll.ntdll
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        nt.NtSetInformationProcess.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        target = ctypes.c_void_p(handle) if handle is not None else k32.GetCurrentProcess()
+        k32.SetPriorityClass(target, NORMAL_PRIORITY_CLASS)
+
+        class _MEMORY_PRIORITY_INFORMATION(ctypes.Structure):
+            _fields_ = [("MemoryPriority", ctypes.c_ulong)]
+
+        mem = _MEMORY_PRIORITY_INFORMATION(5)  # MEMORY_PRIORITY_NORMAL
+        k32.SetProcessInformation(target, 0, ctypes.byref(mem), ctypes.sizeof(mem))
+        io_prio = ctypes.c_ulong(2)  # IoPriorityNormal
+        nt.NtSetInformationProcess(target, 33, ctypes.byref(io_prio), 4)
+    except Exception:
+        pass
+
+
+def _alive(url, timeout=0.5):
+    u = urllib.parse.urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=min(0.3, timeout)):
+            pass
+    except Exception:
+        return False
     for path in ("/health", "/"):
         try:
             req = urllib.request.Request(url + path, method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 if r.status < 500:
                     return True
         except urllib.error.HTTPError as e:
@@ -617,12 +653,14 @@ def _launch_engine(cfg, gpu):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=_stderr_file if _stderr_file is not None else subprocess.DEVNULL,
-            creationflags=NO_WINDOW if os.name == "nt" else 0,
+            creationflags=(NO_WINDOW | NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0,
         )
     except Exception:
         _close_stderr()
         raise
     _bind_to_us(_proc)
+    if os.name == "nt" and getattr(_proc, "_handle", None):
+        promote_process_priority(int(_proc._handle))
     _state.update(device="gpu" if gpu else "cpu", last_speech=time.time())
 
 
@@ -636,15 +674,18 @@ def _notify_engine_ready():
             _set_line("聞いています…（準備完了）")
 
 
-def ensure_engine(cfg):
+def ensure_engine(cfg, gen=None):
     """Return whisper-server URL, starting the local server if needed."""
     url = _whisper_url(cfg)
-    if _alive(url):
-        _state["engine"] = "ready"
+    if _state.get("engine") == "ready" and _alive(url):
+        _state["error"] = ""
         return url
     with _engine_lock:
+        if _stop_evt.is_set() or (gen is not None and gen != _worker_gen):
+            raise SpeechError("音声認識が停止されました。")
         if _alive(url):
             _state["engine"] = "ready"
+            _state["error"] = ""
             return url
         inst = installed(cfg)
         if not inst["server"]:
@@ -655,18 +696,19 @@ def ensure_engine(cfg):
             raise SpeechError(f"Whisper モデルが見つかりません（{inst['model_path']}）。tools/setup_whisper.ps1 を実行してください。")
 
         s = settings()
-        gpu = bool(s.get("use_gpu", cfg.get("whisper_use_gpu", True)))
+        trying_gpu = bool(s.get("use_gpu", cfg.get("whisper_use_gpu", True)))
         _state["engine"] = "starting"
         _set_line("音声認識エンジンを起動中…（初回は数秒かかります）")
         with _lock:
             if _proc is None or _proc.poll() is not None:
-                _launch_engine(cfg, gpu)
+                _launch_engine(cfg, trying_gpu)
         deadline = time.time() + START_WAIT
         while True:
-            if _stop_evt.is_set():
+            if _stop_evt.is_set() or (gen is not None and gen != _worker_gen):
                 raise SpeechError("音声認識が停止されました。")
             if _alive(url):
                 _state["engine"] = "ready"
+                _state["error"] = ""
                 _notify_engine_ready()
                 return url
             with _lock:
@@ -675,7 +717,7 @@ def ensure_engine(cfg):
             if dead or timed_out:
                 _close_stderr()
                 tail = _read_stderr_tail()
-                if _state.get("device") == "gpu":
+                if trying_gpu:
                     if tail:
                         log.warning("speech: whisper-server GPU stderr:\n%s", tail)
                     log.warning(
@@ -684,6 +726,7 @@ def ensure_engine(cfg):
                     )
                     if timed_out:
                         stop_engine()
+                    trying_gpu = False
                     with _lock:
                         if _proc is None or _proc.poll() is not None:
                             _launch_engine(cfg, False)
@@ -857,13 +900,13 @@ def update(cfg, backend=None, mode=None, use_gpu=None, mic_name=None):
 
 # ---- resident capture + VAD + wake/active state machine -------------------------------------
 
-def _prewarm_engine(cfg):
-    if _stop_evt.is_set():
+def _prewarm_engine(cfg, gen=None):
+    if _stop_evt.is_set() or (gen is not None and gen != _worker_gen):
         return
     try:
-        ensure_engine(cfg)
+        ensure_engine(cfg, gen=gen)
     except Exception as e:
-        if not _stop_evt.is_set():
+        if not _stop_evt.is_set() and (gen is None or gen == _worker_gen):
             _state["error"] = str(e)
             _set_line(str(e))
             log.warning("speech: prewarm failed: %s", e)
@@ -878,9 +921,10 @@ def start_prewarm(cfg=None):
             return
         if _prewarm_worker and _prewarm_worker.is_alive():
             return
+        gen = _worker_gen
         _prewarm_worker = threading.Thread(
             target=_prewarm_engine,
-            args=(_cfg_ref or {},),
+            args=(_cfg_ref or {}, gen),
             name="speech-prewarm",
             daemon=True,
         )
@@ -888,11 +932,12 @@ def start_prewarm(cfg=None):
 
 
 def start_worker(cfg=None):
-    global _worker, _transcribe_worker, _utterance_q, _cfg_ref
+    global _worker, _transcribe_worker, _utterance_q, _cfg_ref, _worker_gen
     if cfg is not None:
         _cfg_ref = cfg
     with _lock:
         _stop_evt.clear()
+        _worker_gen += 1
         if _utterance_q is None:
             _utterance_q = queue.Queue(maxsize=UTTERANCE_QUEUE_MAX)
         if not (_worker and _worker.is_alive()):
@@ -910,9 +955,10 @@ def start_worker(cfg=None):
 
 
 def stop_worker():
-    global _worker, _transcribe_worker, _prewarm_worker, _utterance_q
+    global _worker, _transcribe_worker, _prewarm_worker, _utterance_q, _worker_gen
     _stop_evt.set()
     with _lock:
+        _worker_gen += 1
         w, _worker = _worker, None
         tw, _transcribe_worker = _transcribe_worker, None
         pw, _prewarm_worker = _prewarm_worker, None

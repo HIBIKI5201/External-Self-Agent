@@ -885,6 +885,7 @@ def main():
     handler = runtime_log.handler(db.DATA_DIR, CFG)
     logging.basicConfig(level=logging.INFO, handlers=[handler],
                         format="%(asctime)s %(levelname)s %(message)s")
+    speech.promote_process_priority()
     db.init()
     db.sync_projects(CFG)
     os.makedirs(CFG["default_folder"], exist_ok=True)
