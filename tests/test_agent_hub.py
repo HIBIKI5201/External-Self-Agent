@@ -169,6 +169,34 @@ def test_release_can_be_retried_after_the_task_write_fails():
         assert db.get_task(task["id"])["notes"].count("要約") == 1
 
 
+def test_release_under_a_real_database_lock_records_once_after_the_lock_goes():
+    import sqlite3
+    with Sandbox(copy_real=False):
+        _projects()
+        task = db.add_task("ロック中の完了", project="SymphonyKillChord")
+        s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/a")
+        holder = sqlite3.connect(db.DB_PATH)
+        holder.execute("BEGIN IMMEDIATE")  # another process holds the write lock
+        real_connect = sqlite3.connect
+        quick = lambda path, *a, **k: real_connect(path, *a, **{**k, "timeout": 0.1})
+        try:
+            with patch.object(local_api, "post", return_value=True), patch.object(db.sqlite3, "connect", quick):
+                try:
+                    agent_hub.release(s["session"], "ロック後の要約")
+                    raise AssertionError("the locked database must surface")
+                except sqlite3.OperationalError:
+                    pass
+        finally:
+            holder.rollback()
+            holder.close()
+        assert "ロック後の要約" not in (db.get_task(task["id"])["notes"] or "")
+        assert [a["session_id"] for a in agent_hub.snapshot()["agents"]] == [s["session"]], "still held"
+        with patch.object(local_api, "post", return_value=True):
+            assert agent_hub.release(s["session"], "ロック後の要約")["task"]["status"] == "done"
+            assert agent_hub.release(s["session"], "ロック後の要約")["already"]
+        assert db.get_task(task["id"])["notes"].count("ロック後の要約") == 1
+
+
 def test_heartbeat_never_revives_a_released_session():
     with Sandbox(copy_real=False):
         _projects()
