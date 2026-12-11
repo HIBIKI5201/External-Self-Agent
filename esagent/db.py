@@ -665,7 +665,8 @@ class ReadOnlyTask(ValueError):
 def update_task(task_id, title=None, status=None, due=None, project=None, notes_append=None, notes=None,
                 source=None, con=None):
     """None means "leave unchanged"; due="" clears the due date; notes replaces, notes_append appends.
-    A read-only task's status cannot move to or from done unless source="linked" (raises ReadOnlyTask).
+    A read-only task's status cannot move to or from done unless source="linked" (raises ReadOnlyTask),
+    or its source allows writing back and the file was changed first (#357; linked_todos.WritebackFailed).
     con: write inside the caller's open transaction (the agent hub's release, #355)."""
     if con is None:
         with connect() as own:
@@ -679,7 +680,9 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
         return None
     if (task.get("read_only") and source != "linked" and status in STATUSES and status != task["status"]
             and "done" in (status, task["status"])):
-        raise ReadOnlyTask(task)
+        import linked_todos  # a source that allows it takes the change into its file first (#357)
+        if not linked_todos.write_back(task, status, con):
+            raise ReadOnlyTask(task)
     # Only fields whose value changes are written: an unchanged update keeps rev and updated_at,
     # so it neither syncs to Google again nor reorders "recently done" (#200).
     sets, args = [], []

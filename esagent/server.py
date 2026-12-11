@@ -68,10 +68,16 @@ log = logging.getLogger("esagent")
 traffic = runtime_log.Traffic(log)
 
 
+def _writable(tasks, ids):
+    """A read-only task whose source writes completions back gets a working checkbox (#357)."""
+    return [{**t, "writeback": t["id"] in ids} if t.get("read_only") else t for t in tasks]
+
+
 def state():
+    wb = linked_todos.writable_task_ids(CFG)
     return {
-        "tasks": db.list_tasks(),
-        "done": db.recently_done(),
+        "tasks": _writable(db.list_tasks(), wb),
+        "done": _writable(db.recently_done(), wb),
         "projects": db.list_projects(),
         "handoffs": [{**h, "provider": (pid := ai_hub.provider_of(h["id"])),
                       "provider_name": ai_hub.PROVIDERS.get(pid, {}).get("name", "Claude Code")}
