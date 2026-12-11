@@ -374,6 +374,16 @@ def test_project_setup_writes_es_agent_folder_and_excludes_it_once():
                                 capture_output=True, text=True).stdout
         assert ".es-agent" not in status, status
 
+        # A folder name with pattern characters is matched literally.
+        os.makedirs(os.path.join(repo, "Game[1]"))
+        os.makedirs(os.path.join(repo, "Game1"))
+        assert project_setup.setup("Game[1]", os.path.join(repo, "Game[1]"))["excluded"] is True
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo,
+                                capture_output=True, text=True).stdout
+        assert ".es-agent" not in status, status
+        ignored = subprocess.run(["git", "check-ignore", "-q", "Game1/.es-agent/PROTOCOL.md"], cwd=repo)
+        assert ignored.returncode == 1, "the escaped rule must not match another folder"
+
         # An exclude file holding cp932 comments keeps its bytes and still gets the rule.
         other = os.path.join(sb.dir, "Other")
         os.makedirs(other)

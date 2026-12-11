@@ -12,6 +12,7 @@ Files are rewritten only when their text changes; running this again changes not
 """
 import logging
 import os
+import re
 
 import db
 
@@ -136,7 +137,9 @@ def _write(path, text):
 def exclude(common, rel="."):
     """Add `/<rel>/.es-agent/` to info/exclude once. True if added. The file's existing bytes are kept
     as they are (it may hold comments in any encoding); the rule itself is ASCII or UTF-8."""
-    prefix = "" if rel in ("", ".") else rel.replace(os.sep, "/").strip("/") + "/"
+    # Folder names are literal: escape what Git reads as a pattern (Game[1] is not a character class).
+    prefix = "" if rel in ("", ".") else re.sub(r"([\\*?\[\]!#])", r"\\\1",
+                                                 rel.replace(os.sep, "/").strip("/")) + "/"
     rule = f"/{prefix}{DIR}/"
     path = os.path.join(common, "info", "exclude")
     try:
