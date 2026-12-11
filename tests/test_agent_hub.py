@@ -197,6 +197,52 @@ def test_release_under_a_real_database_lock_records_once_after_the_lock_goes():
         assert db.get_task(task["id"])["notes"].count("ロック後の要約") == 1
 
 
+def test_a_claim_during_a_failing_release_waits_and_then_still_sees_the_lock():
+    import sqlite3
+    import threading
+    with Sandbox(copy_real=False):
+        _projects()
+        task = db.add_task("記録中に割り込まれる", project="SymphonyKillChord")
+        s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/a")
+        recording, fail_now = threading.Event(), threading.Event()
+        real_record = agent_hub._record_release
+
+        def slow_then_broken(con, row, summary, task_done):
+            real_record(con, row, summary, task_done)  # the summary is written inside the transaction ...
+            recording.set()
+            fail_now.wait(5)
+            raise RuntimeError("記録に失敗した")  # ... and then the record fails
+        errors = []
+
+        def run_release():
+            try:
+                agent_hub.release(s["session"], "途中で失敗する要約")
+            except RuntimeError as e:
+                errors.append(e)
+        with patch.object(local_api, "post", return_value=True), \
+                patch.object(agent_hub, "_record_release", side_effect=slow_then_broken):
+            worker = threading.Thread(target=run_release)
+            worker.start()
+            assert recording.wait(5), "release must reach the record"
+            real_connect = sqlite3.connect
+            quick = lambda path, *a, **k: real_connect(path, *a, **{**k, "timeout": 0.1})
+            try:
+                with patch.object(db.sqlite3, "connect", quick):
+                    try:
+                        agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/Scripts/"], cwd="C:/wt/b")
+                        raise AssertionError("a claim must not slip in while release holds the write lock")
+                    except sqlite3.OperationalError:
+                        pass
+            finally:
+                fail_now.set()
+                worker.join(5)
+        assert len(errors) == 1, "the failed record surfaces to the caller"
+        assert "途中で失敗する要約" not in (db.get_task(task["id"])["notes"] or ""), "nothing half-written"
+        again = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/Scripts/"], cwd="C:/wt/b")
+        assert not again["ok"] and again["conflict"]["agent"] == "claude", again
+        assert [a["session_id"] for a in agent_hub.snapshot()["agents"]] == [s["session"]], "still held"
+
+
 def test_heartbeat_never_revives_a_released_session():
     with Sandbox(copy_real=False):
         _projects()
