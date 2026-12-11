@@ -352,9 +352,10 @@ def _record_release(con, s, summary, task_done):
         note = f"[{s['agent_name']}] {summary}" if summary else f"[{s['agent_name']}] 作業を終えた"
         try:
             t = db.update_task(s["task_id"], status="done" if task_done else None, notes_append=note, con=con)
-        except db.ReadOnlyTask:  # completed in its own file; the report still goes on the task
+        except db.ReadOnlyTask as e:  # completed in its own file; the report still goes on the task
             t = db.update_task(s["task_id"], notes_append=note, con=con)
             out["read_only"] = True
+            out["read_only_reason"] = str(e)  # where to complete it, or why writing back failed (#357)
         out["task"] = {"id": s["task_id"], "status": t["status"]} if t else None
         changed = bool(t)
     out["changed"] = changed

@@ -1,16 +1,19 @@
 """TODO lists kept in other repositories, read into E.S. Agent tasks (AS-18, #49).
 
 Each source in config.json "linked_todos" is one TOML file in another repository (for now the
-equipment list of WarframeDocument). The TOML file is the source of truth and is only read:
+equipment list of WarframeDocument). The TOML file is the source of truth and is read:
 - every unfinished [[items]] becomes one task in the source's project, with the missing parts in the notes;
 - an item that turns done in the file marks its task done; one that turns undone again reopens it;
 - a task the user changed (status, notes) is left alone until the file itself changes that item.
 A file that is missing, unreadable, broken or in an unknown shape changes no task; its state is shown.
+A source with "writeback": true also takes completions made in E.S. Agent back into the file (#357):
+only the item's `done = …` line is rewritten, and nothing is written when that is not certain.
 """
 import datetime as dt
 import json
 import logging
 import os
+import re
 import threading
 import time
 import tomllib
@@ -18,6 +21,7 @@ import tomllib
 import db
 
 INTERVAL_SECONDS = 60
+LOCK_SECONDS = 10
 HEADER = "{label} から（読み取りのみ。完了はリポジトリ側で付ける）"
 
 log = logging.getLogger("esagent.linked")
@@ -40,13 +44,23 @@ def read_items(path):
     """[{name, done, notes...}] from the TOML file, or SourceError(state) saying what is wrong with it."""
     try:
         with open(path, "rb") as f:
-            data = tomllib.load(f)
+            raw = f.read()
     except FileNotFoundError:
         raise SourceError("missing", "ファイルがありません")
+    except OSError as e:
+        raise SourceError("unreadable", f"読み取れません（{e.__class__.__name__}）")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise SourceError("unreadable", f"読み取れません（{e.__class__.__name__}）")
+    return _parse_items(text.removeprefix("\ufeff"))
+
+
+def _parse_items(text):
+    try:
+        data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise SourceError("broken", f"TOML として読めません（{e}）")
-    except (OSError, UnicodeDecodeError) as e:
-        raise SourceError("unreadable", f"読み取れません（{e.__class__.__name__}）")
     items = data.get("items")
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         raise SourceError("format", "[[items]] の一覧がない、知らない形式です")
@@ -157,6 +171,174 @@ def _apply(src, items):
     return stats
 
 
+# ---- writing a completion back to the file (#357) ---------------------------
+# The file stays the source of truth: only a source the user allowed ("writeback": true) is written,
+# only the `done = true/false` line of the one [[items]] block whose name matches, and only when the
+# result reads back as the same file with that one item changed. Anything less certain writes
+# nothing and raises WritebackFailed, so the task is not changed either.
+
+class WritebackFailed(db.ReadOnlyTask):
+    """The file could not be changed safely; the task stays as it was. Still a ReadOnlyTask, so the
+    agent hub and handoffs fall back to recording the report only."""
+
+    def __init__(self, task, reason):
+        ValueError.__init__(self, f"「{task['title']}」を元のファイルに書き戻せなかったので、完了は変えていないよ"
+                                  f"（{reason}）。元のファイルの done を書き換えてね。")
+        self.task, self.reason = task, reason
+
+
+def _config():
+    return db.load_config()
+
+
+def _source_for(con, task_id, cfg):
+    """(source, linked_items row) for a task read from a source that allows writing back, or (None, None)."""
+    srcs = {s["name"]: s for s in sources(cfg) if s.get("writeback") is True}
+    if not srcs:
+        return None, None
+    rows = [dict(r) for r in con.execute("SELECT * FROM linked_items WHERE task_id = ?", (task_id,))]
+    rows = [r for r in rows if r["source"] in srcs]
+    if len(rows) != 1:
+        return None, None
+    return srcs[rows[0]["source"]], rows[0]
+
+
+def writable_task_ids(cfg):
+    """Ids of the read-only tasks whose completion is written back to their file (the screen's checkbox)."""
+    names = [s["name"] for s in sources(cfg) if s.get("writeback") is True]
+    if not names:
+        return set()
+    with db.connect() as con:
+        return {r[0] for r in con.execute(
+            f"SELECT task_id FROM linked_items WHERE task_id IS NOT NULL AND source IN ({','.join('?' * len(names))})",
+            names)}
+
+
+_HEADER_RE = re.compile(r"^[ \t]*\[")                      # any table or array-of-tables header
+_ITEMS_RE = re.compile(r"^[ \t]*\[\[[ \t]*items[ \t]*\]\][ \t]*(#.*)?$")
+_NAME_RE = re.compile(r"^[ \t]*name[ \t]*=")
+_DONE_RE = re.compile(r"^([ \t]*done[ \t]*=[ \t]*)(true|false)([ \t]*(#.*)?)$")
+
+
+def _split_eol(line):
+    body = line.rstrip("\r\n")
+    return body, line[len(body):]
+
+
+def set_done_in_text(text, name, done):
+    """The TOML text with the `done` line of the [[items]] block named `name` set to `done`.
+    Raises ValueError (with the reason in Japanese) when that one line cannot be found for sure."""
+    lines = text.splitlines(keepends=True)
+    blocks, start = [], None
+    for i, line in enumerate(lines):
+        body = _split_eol(line)[0]
+        if _HEADER_RE.match(body):
+            if start is not None:
+                blocks.append((start, i))
+            start = i if _ITEMS_RE.match(body) else None
+    if start is not None:
+        blocks.append((start, len(lines)))
+    matched = []
+    for a, b in blocks:
+        names = []
+        for i in range(a + 1, b):
+            body = _split_eol(lines[i])[0]
+            if _NAME_RE.match(body):
+                try:
+                    names.append(tomllib.loads(body).get("name"))
+                except tomllib.TOMLDecodeError:
+                    names.append(None)  # a multi-line name: cannot be matched safely
+        if isinstance(names[0] if len(names) == 1 else None, str) and names[0].strip() == name:
+            matched.append((a, b))
+    if not matched:
+        raise ValueError("ファイルにこの項目が見つからない")
+    if len(matched) > 1:
+        raise ValueError("同じ名前の項目が 2 つ以上ある")
+    a, b = matched[0]
+    hits = [i for i in range(a + 1, b) if _DONE_RE.match(_split_eol(lines[i])[0])]
+    if len(hits) != 1:
+        raise ValueError("項目に done = true/false の行が 1 つだけある形ではない")
+    i = hits[0]
+    body, eol = _split_eol(lines[i])
+    m = _DONE_RE.match(body)
+    if m.group(2) == ("true" if done else "false"):
+        raise ValueError("ファイルではもう" + ("完了" if done else "未完了") + "になっている")
+    lines[i] = m.group(1) + ("true" if done else "false") + m.group(3) + eol
+    return "".join(lines)
+
+
+def _same_except(before, after, name, done):
+    """Does the new file read as the old one with only that item's done changed?"""
+    if len(before) != len(after):
+        return False
+    for x, y in zip(before, after):
+        if x["name"] == name:
+            if y["done"] is not done or {**x, "done": done} != y:
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+def write_back(task, status, con):
+    """Called by db.update_task when a read-only task is to be completed or reopened.
+    False: its source does not allow writing back (the caller refuses as before). True: the file now
+    says so and linked_items agrees, so the task may change. Raises WritebackFailed otherwise."""
+    cfg = _config()
+    src, row = _source_for(con, task["id"], cfg)
+    if not src:
+        return False
+    done = status == "done"
+    path = src["file"]
+    try:
+        before_stat = os.stat(path)
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise WritebackFailed(task, f"ファイルを読めない: {e.__class__.__name__}")
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    try:
+        text = raw[3 if bom else 0:].decode("utf-8")
+        old_items = _parse_items(text)
+        new_text = set_done_in_text(text, row["item"], done)
+        new_items = _parse_items(new_text)
+    except SourceError as e:
+        raise WritebackFailed(task, str(e))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise WritebackFailed(task, str(e))
+    if not _same_except(old_items, new_items, row["item"], done):
+        raise WritebackFailed(task, "書き換えるとほかの項目まで変わってしまう")
+    data = (b"\xef\xbb\xbf" if bom else b"") + new_text.encode("utf-8")
+    # The reading loop holds this lock while it writes tasks; the caller may hold a DB transaction
+    # (the agent hub's release), so never wait for it without end.
+    if not _lock.acquire(timeout=LOCK_SECONDS):
+        raise WritebackFailed(task, "ファイルの読み込み中で書けない。少し待ってからもう一度")
+    try:
+        try:
+            now_stat = os.stat(path)
+            if (now_stat.st_mtime_ns, now_stat.st_size) != (before_stat.st_mtime_ns, before_stat.st_size):
+                raise WritebackFailed(task, "書き込む直前にファイルが変わった")
+            tmp = f"{path}.es-agent-{os.getpid()}.tmp"
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            st = os.stat(path)
+        except OSError as e:
+            raise WritebackFailed(task, f"ファイルに書けない: {e.__class__.__name__}")
+        # The next read of the file must find nothing to do: not undo the change, not add a task again.
+        con.execute("UPDATE linked_items SET done = ? WHERE source = ? AND item = ?",
+                    (int(done), row["source"], row["item"]))
+        _seen[(src["name"], path)] = (st.st_mtime_ns, st.st_size)
+    finally:
+        _lock.release()
+    log.info("linked todo %s: wrote done=%s for %s", src["name"], done, row["item"])
+    return True
+
+
 # ---- README in the source's directory (#184) --------------------------------
 # An agent working in the other repository cannot see from there that E.S. Agent reads the file,
 # nor how to complete a task. Only a directory named .es-agent gets one: it is E.S. Agent's own,
@@ -172,18 +354,17 @@ README_BODY = """\
 # .es-agent: E.S. Agent が読み取る TODO
 
 このディレクトリの TOML ファイルは、E.S. Agent が約 60 秒ごとに読み取り、タスクとして取り込んでいます。
-**ファイルが正本**で、E.S. Agent からは書き換えません。
+{intro}
 
-| ファイル | ソース名 | 取り込み先のプロジェクト |
-|---|---|---|
+| ファイル | ソース名 | 取り込み先のプロジェクト | E.S. Agent での完了 |
+|---|---|---|---|
 {rows}
 
 ## 完了のつけ方
 
 - 該当する `[[items]]` の `done` を `true` に書き換えて保存する。約 60 秒でタスクが完了になる（E.S. Agent の `/sync` ならすぐ）。
 - `false` に戻すとタスクは再開する。
-- E.S. Agent の画面・チャット・MCP の `update_task`・Google ToDo からは完了にできない（読み取り専用のタスク）。
-
+{complete}
 ## 項目の形式
 
 ```toml
@@ -208,10 +389,26 @@ def _cell(text):
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+READ_ONLY_INTRO = "**ファイルが正本**で、E.S. Agent からは書き換えません。"
+WRITEBACK_INTRO = ("**ファイルが正本**です。E.S. Agent からは、表で「ファイルに書き戻す」になっているファイルの"
+                   "項目の `done` の行だけを書き換えます。")
+READ_ONLY_RULE = "- E.S. Agent の画面・チャット・MCP の `update_task`・Google ToDo からは完了にできない（読み取り専用のタスク）。\n"
+WRITEBACK_RULE = (
+    "- 「ファイルに書き戻す」のファイルは、E.S. Agent の画面のチェック・MCP の `update_task`・エージェントハブの完了"
+    "（`release`、引き継ぎの完了）でも完了・再開できる。そのとき E.S. Agent が、該当する `[[items]]` の"
+    " `done = true/false` の行だけを書き換える（コメント・並び・改行コードはそのまま）。"
+    "項目が見つからない・同じ名前が 2 つある・`done` の行がない・直前にファイルが変わったときは、書かずに失敗を返し、タスクも変えない。\n"
+    "- チャット・Google ToDo からは、どのファイルのタスクも完了にできない。\n"
+    "- 「読み取りのみ」のファイルは、E.S. Agent の画面・MCP の `update_task` からも完了にできない。\n")
+
+
 def readme_block(srcs):
     rows = "\n".join(f"| `{_cell(os.path.basename(s['file']))}` | {_cell(s.get('label') or s['name'])} "
-                     f"| {_cell(s['project'])} |" for s in srcs)
-    return BEGIN + "\n" + README_BODY.format(rows=rows) + END
+                     f"| {_cell(s['project'])} | {'ファイルに書き戻す' if s.get('writeback') is True else '読み取りのみ'} |"
+                     for s in srcs)
+    wb = any(s.get("writeback") is True for s in srcs)
+    return BEGIN + "\n" + README_BODY.format(rows=rows, intro=WRITEBACK_INTRO if wb else READ_ONLY_INTRO,
+                                             complete=WRITEBACK_RULE if wb else READ_ONLY_RULE) + END
 
 
 def merged_readme(old, block):
