@@ -509,3 +509,16 @@ def test_control_panel_api_and_event_stream():
         finally:
             app.shutdown()
             app.server_close()
+
+
+def test_cli_branch_reads_the_given_folder_even_when_git_dir_points_elsewhere():
+    with tempfile.TemporaryDirectory() as tmp:
+        hook_repo, work = os.path.join(tmp, "hook"), os.path.join(tmp, "work")
+        for path, branch in ((hook_repo, "hook-branch"), (work, "feature/hub")):
+            os.makedirs(path)
+            _git("init", "-q", "-b", branch, cwd=path)
+            _git("commit", "-q", "--allow-empty", "-m", "init", cwd=path)
+        # a Git hook or another tool exports GIT_DIR for its own repository
+        env = {"GIT_DIR": os.path.join(hook_repo, ".git"), "GIT_WORK_TREE": hook_repo}
+        with patch.dict(os.environ, env):
+            assert agent_cli._branch(work) == "feature/hub"
