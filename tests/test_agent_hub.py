@@ -50,7 +50,7 @@ def test_paths_overlap_by_directory_prefix():
     assert agent_hub.norm_paths("Assets/A, Assets/B") == ["assets/a", "assets/b"]
     assert n("Assets/./Audio") == n("Assets/Tmp/../Audio") == "assets/audio"
     assert not ov(n("Assets/A"), n("Assets/AB"))
-    for bad in ("../Other", "Assets/../../x", "C:/Windows"):
+    for bad in ("../Other", "Assets/../../x", "C:/Windows", "C:\\Windows", "/etc/passwd", "\\\\server\\share"):
         try:
             n(bad)
             raise AssertionError(f"{bad} leaves the project")

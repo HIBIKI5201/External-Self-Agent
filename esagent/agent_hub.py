@@ -48,13 +48,18 @@ def _iso(t):
 def norm_path(path):
     """'.\\Assets\\Scripts\\Audio\\' -> 'assets/scripts/audio'. '', '.', '/', '*' -> WHOLE.
     Inner '.' and '..' are resolved ('Assets/./Audio' is 'assets/audio'); a path leaving the project is refused."""
-    p = str(path or "").strip().strip('"').replace("\\", "/").strip("/")
+    raw = str(path or "").strip().strip('"').replace("\\", "/")
+    if raw in ("", ".", "/", "*"):
+        return WHOLE
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):  # absolute: may name anything on the PC
+        raise HubError(f"path must be relative to the project folder: {path}")
+    p = raw.strip("/")
     if p in ("", ".", "*"):
         return WHOLE
     p = posixpath.normpath(p)
     if p == "..":
         raise HubError(f"path outside the project: {path}")
-    if p.startswith("../") or re.match(r"^[A-Za-z]:", p):
+    if p.startswith("../"):
         raise HubError(f"path outside the project: {path}")
     return WHOLE if p == "." else p.casefold()
 
