@@ -121,7 +121,7 @@ TOOLS = [
             "task_id": {"type": "integer"},
             "handoff_id": {"type": "integer"},
             "paths": {"type": "array", "items": {"type": "string"}, "description": "編集するパス（ディレクトリは前方一致）"},
-            "cwd": {"type": "string", "description": "作業ディレクトリ（worktree の絶対パス）"},
+            "cwd": {"type": "string", "description": "作業ディレクトリ（worktree の絶対パス。Unity では必須）"},
             "git_branch": {"type": "string"},
             "ttl_min": {"type": "integer", "description": "ロックの有効分数（既定 30）"},
             "session": {"type": "string", "description": "claim が返した session"},
@@ -189,7 +189,7 @@ def _hub(args):
                                session_id=args.get("session"), handoff_id=args.get("handoff_id"))
     if action == "memo":
         return agent_hub.memo(args.get("project"), args.get("agent"), args.get("message"),
-                              session_id=args.get("session"))
+                              session_id=args.get("session"), cwd=args.get("cwd"))
     if action == "heartbeat":
         return agent_hub.heartbeat(args["session"], status=args.get("status"),
                                    ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN)

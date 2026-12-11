@@ -68,43 +68,55 @@ description: EsAgent のタスク・引き継ぎ・並列作業ロックの詳�
 """
 
 
-def _git_common_dir(folder):
-    """The repository's shared .git folder (where info/exclude lives), or None if not a Git folder."""
-    dot = os.path.join(folder, ".git")
+def _git_top(folder):
+    """The top of the working copy that contains folder (nearest parent with .git), or None."""
+    probe = os.path.normpath(os.path.abspath(folder))
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+
+
+def _git_common_dir(top):
+    """The repository's shared .git folder (where info/exclude lives) for a working copy's top."""
+    dot = os.path.join(top, ".git")
     if os.path.isdir(dot):
         return dot
-    if os.path.isfile(dot):  # a worktree: "gitdir: <main>/.git/worktrees/<name>"
-        try:
-            with open(dot, encoding="utf-8") as f:
-                line = f.read().strip()
-        except OSError:
-            return None
-        if not line.startswith("gitdir:"):
-            return None
-        gitdir = os.path.normpath(os.path.join(folder, line[len("gitdir:"):].strip()))
-        try:
-            with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as f:
-                return os.path.normpath(os.path.join(gitdir, f.read().strip()))
-        except OSError:
-            return gitdir
-    return None
+    try:  # a linked worktree: "gitdir: <main>/.git/worktrees/<name>"
+        with open(dot, encoding="utf-8", errors="replace") as f:
+            line = f.read().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = os.path.normpath(os.path.join(top, line[len("gitdir:"):].strip()))
+    try:
+        with open(os.path.join(gitdir, "commondir"), encoding="utf-8", errors="replace") as f:
+            return os.path.normpath(os.path.join(gitdir, f.read().strip()))
+    except OSError:
+        return gitdir
 
 
 def worktrees(common):
-    """The folders of the repository's other worktrees (from .git/worktrees/*/gitdir)."""
+    """Every working copy of the repository: the main one (the folder holding .git), then the linked
+    ones (from .git/worktrees/*/gitdir)."""
     out = []
+    if os.path.basename(common) == ".git" and os.path.isdir(os.path.dirname(common)):
+        out.append(os.path.dirname(common))
     base = os.path.join(common, "worktrees")
-    if not os.path.isdir(base):
-        return out
-    for name in sorted(os.listdir(base)):
-        try:
-            with open(os.path.join(base, name, "gitdir"), encoding="utf-8") as f:
-                dotgit = f.read().strip()
-        except OSError:
-            continue
-        folder = os.path.dirname(os.path.normpath(dotgit))
-        if os.path.isdir(folder):
-            out.append(folder)
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base)):
+            try:
+                with open(os.path.join(base, name, "gitdir"), encoding="utf-8", errors="replace") as f:
+                    dotgit = f.read().strip()
+            except OSError:
+                continue
+            folder = os.path.dirname(os.path.normpath(dotgit))
+            if os.path.isdir(folder):
+                out.append(folder)
     return out
 
 
@@ -114,28 +126,32 @@ def _write(path, text):
         with open(path, encoding="utf-8") as f:
             if f.read() == text:
                 return False
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
     db.write_atomic(path, text)
     return True
 
 
-def exclude(common):
-    """Add `.es-agent/` to info/exclude once. True if added."""
+def exclude(common, rel="."):
+    """Add `/<rel>/.es-agent/` to info/exclude once. True if added. The file's existing bytes are kept
+    as they are (it may hold comments in any encoding); the rule itself is ASCII or UTF-8."""
+    prefix = "" if rel in ("", ".") else rel.replace(os.sep, "/").strip("/") + "/"
+    rule = f"/{prefix}{DIR}/"
     path = os.path.join(common, "info", "exclude")
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(path, "rb") as f:
+            raw = f.read()
     except OSError:
-        text = ""
-    lines = {line.strip() for line in text.splitlines()}
-    if {DIR, DIR + "/", "/" + DIR, "/" + DIR + "/"} & lines:
+        raw = b""
+    lines = {line.strip() for line in raw.splitlines()}
+    want = {rule, rule.rstrip("/"), rule.lstrip("/"), rule.strip("/")}
+    if {w.encode("utf-8") for w in want} & lines:
         return False
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    sep = "" if not text or text.endswith("\n") else "\n"
-    with open(path, "a", encoding="utf-8", newline="\n") as f:
-        f.write(f"{sep}# EsAgent のローカル連携ファイル（自動追加）\n/{DIR}/\n")
+    sep = b"" if not raw or raw.endswith(b"\n") else b"\n"
+    with open(path, "ab") as f:
+        f.write(sep + b"# EsAgent local files (added automatically)\n" + rule.encode("utf-8") + b"\n")
     return True
 
 
@@ -150,17 +166,24 @@ def setup(name, folder):
     """Write `.es-agent/` into the project folder (and its worktrees). Returns what changed."""
     if not folder or not os.path.isdir(folder):
         return {"project": name, "skipped": "no folder"}
-    common = _git_common_dir(folder)
-    targets = [folder] + ([w for w in worktrees(common) if os.path.normcase(w) != os.path.normcase(folder)]
-                          if common else [])
+    top = _git_top(folder)
+    common = _git_common_dir(top) if top else None
+    rel = os.path.relpath(os.path.abspath(folder), top) if common else "."
+    # The same place in every working copy (the folder may be a subfolder of the repository).
+    targets, seen = [], set()
+    for root in [folder] + ([os.path.normpath(os.path.join(w, rel)) for w in worktrees(common)] if common else []):
+        key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+        if key not in seen and os.path.isdir(root):
+            seen.add(key)
+            targets.append(root)
     written = []
     for target in targets:
-        for rel, text in files(name).items():
-            if _write(os.path.join(target, rel), text):
-                written.append(os.path.join(target, rel))
+        for inner, text in files(name).items():
+            if _write(os.path.join(target, inner), text):
+                written.append(os.path.join(target, inner))
     out = {"project": name, "folder": folder, "written": written}
     if common:
-        out["excluded"] = exclude(common)
+        out["excluded"] = exclude(common, rel)
     return out
 
 
@@ -179,7 +202,7 @@ def setup_all(only=None):
     for p in rows:
         try:
             results.append(setup(p["name"], p.get("folder")))
-        except OSError as e:
+        except (OSError, ValueError) as e:
             log.warning("es-agent setup failed for %s: %s", p["name"], e)
             results.append({"project": p["name"], "error": str(e)})
     return {"ok": True, "projects": results}

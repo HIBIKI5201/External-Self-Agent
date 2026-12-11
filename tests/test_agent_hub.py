@@ -48,6 +48,14 @@ def test_paths_overlap_by_directory_prefix():
     assert not ov(n("Assets/Scripts/UI"), n("Assets/Scripts/Audio"))
     assert ov(n("."), n("Assets/Anything"))
     assert agent_hub.norm_paths("Assets/A, Assets/B") == ["assets/a", "assets/b"]
+    assert n("Assets/./Audio") == n("Assets/Tmp/../Audio") == "assets/audio"
+    assert not ov(n("Assets/A"), n("Assets/AB"))
+    for bad in ("../Other", "Assets/../../x", "C:/Windows"):
+        try:
+            n(bad)
+            raise AssertionError(f"{bad} leaves the project")
+        except agent_hub.HubError:
+            pass
 
 
 def test_claim_conflicts_on_task_and_paths_and_returns_peers_and_notices():
@@ -98,7 +106,7 @@ def test_expired_sessions_are_purged_before_claim():
 def test_memo_extends_heartbeat_and_rejects_long_text():
     with Sandbox(copy_real=False):
         _projects()
-        s = agent_hub.claim("claude", "SymphonyKillChord", paths=["A/"], ttl_min=10)
+        s = agent_hub.claim("claude", "SymphonyKillChord", paths=["A/"], ttl_min=10, cwd="C:/wt/a")
         later = dt.datetime.now() + dt.timedelta(minutes=8)
         with patch.object(agent_hub, "_now", return_value=later):
             agent_hub.memo("SymphonyKillChord", "claude", "共有メモ")
@@ -121,7 +129,7 @@ def test_release_updates_task_frees_lock_and_notifies_es():
     with Sandbox(copy_real=False):
         _projects()
         task = db.add_task("同期修正", project="SymphonyKillChord")
-        s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"])
+        s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/a")
         sent = []
         with patch.object(local_api, "post", side_effect=lambda path, payload: sent.append((path, payload)) or True):
             r = agent_hub.release(s["session"], "同期修正完了・テスト通過")
@@ -129,19 +137,79 @@ def test_release_updates_task_frees_lock_and_notifies_es():
         assert "同期修正完了・テスト通過" in db.get_task(task["id"])["notes"]
         assert [p for p, _ in sent] == ["/api/poke", "/api/es/notify"]
         assert "同期修正完了" in sent[1][1]["message"]
-        assert agent_hub.claim("codex", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"])["ok"]
+        assert agent_hub.claim("codex", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/b")["ok"]
         assert agent_hub.release(s["session"])["already"]
+
+
+def test_release_can_be_retried_after_the_task_write_fails():
+    with Sandbox(copy_real=False):
+        _projects()
+        task = db.add_task("再試行", project="SymphonyKillChord")
+        s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/a")
+        with patch.object(local_api, "post", return_value=True):
+            with patch.object(db, "update_task", side_effect=db.sqlite3.OperationalError("database is locked")):
+                try:
+                    agent_hub.release(s["session"], "要約")
+                    raise AssertionError("the failure must surface")
+                except db.sqlite3.OperationalError:
+                    pass
+            assert agent_hub.snapshot()["agents"][0]["session_id"] == s["session"], "still held, can be retried"
+            r = agent_hub.release(s["session"], "要約")
+        assert r["task"]["status"] == "done" and db.get_task(task["id"])["notes"].count("要約") == 1
+
+
+def test_heartbeat_never_revives_a_released_session():
+    with Sandbox(copy_real=False):
+        _projects()
+        s = agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/"], cwd="C:/wt/a")
+        agent_hub.force_release(s["session"])
+        try:
+            agent_hub.heartbeat(s["session"], status="working")
+            raise AssertionError("a released session must stay released")
+        except agent_hub.HubError:
+            pass
+        assert agent_hub.snapshot()["agents"] == []
+
+
+def test_unread_notes_come_oldest_first_and_sending_a_memo_marks_nothing_read():
+    with Sandbox(copy_real=False):
+        _projects()
+        a = agent_hub.claim("claude", "SymphonyKillChord", paths=["A/"], cwd="C:/wt/a")
+        for i in range(7):
+            agent_hub.memo("SymphonyKillChord", "codex", f"連絡{i}")
+        agent_hub.memo("SymphonyKillChord", "claude", "自分の連絡", session_id=a["session"])
+        first = agent_hub.peers("SymphonyKillChord", agent="claude")
+        assert [n["message"] for n in first["notices"]] == [f"連絡{i}" for i in range(5)]
+        second = agent_hub.peers("SymphonyKillChord", agent="claude")
+        assert [n["message"] for n in second["notices"]] == ["連絡5", "連絡6"]
+        assert "notices" not in agent_hub.peers("SymphonyKillChord", agent="claude")
+
+
+def test_unity_claims_need_a_worktree_and_subfolders_share_it():
+    with Sandbox(copy_real=False) as sb:
+        folder = os.path.join(sb.dir, "Game")
+        os.makedirs(os.path.join(folder, "Assets"))
+        os.makedirs(os.path.join(folder, ".git"))
+        _projects(folder)
+        try:
+            agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/A"])
+            raise AssertionError("a Unity claim without cwd must be refused")
+        except agent_hub.HubError as e:
+            assert "cwd" in str(e)
+        assert agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/A"], cwd=folder)["ok"]
+        sub = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/B"], cwd=os.path.join(folder, "Assets"))
+        assert not sub["ok"] and sub["conflict"]["reason"] == "same_worktree"
 
 
 def test_force_release_from_the_screen_leaves_a_note():
     with Sandbox(copy_real=False):
         _projects()
-        s = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/"])
+        s = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/"], cwd="C:/wt/a")
         assert [a["session_id"] for a in agent_hub.snapshot()["agents"]] == [s["session"]]
         agent_hub.force_release(s["session"])
         snap = agent_hub.snapshot()
         assert snap["agents"] == [] and "人が解放" in snap["notices"][0]["message"]
-        assert agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/"])["ok"]
+        assert agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/"], cwd="C:/wt/a")["ok"]
 
 
 def test_project_is_inferred_from_the_working_directory():
@@ -151,6 +219,9 @@ def test_project_is_inferred_from_the_working_directory():
         _projects(folder)
         c = agent_hub.claim("claude", None, paths=["Assets/"], cwd=os.path.join(folder, "Assets"))
         assert c["ok"] and c["project"] == "SymphonyKillChord"
+        m = mcp_server.call_tool("hub_sync", {"action": "memo", "agent": "claude", "message": "連絡",
+                                              "cwd": os.path.join(folder, "Assets")})
+        assert m["ok"] and m["project"] == "SymphonyKillChord"
 
 
 def test_mcp_worker_mode_lists_six_short_tools_and_answers_compact_json():
@@ -174,10 +245,10 @@ def test_mcp_worker_mode_lists_six_short_tools_and_answers_compact_json():
         rows = json.loads(text)
         assert set(rows[0]) <= {"id", "title", "status", "due", "project"} and "notes" not in rows[0]
         with patch.object(local_api, "post", return_value=False):
-            claim = mcp_server.call_tool("hub_sync", {"action": "claim", "agent": "claude",
+            claim = mcp_server.call_tool("hub_sync", {"action": "claim", "agent": "claude", "cwd": "C:/wt/a",
                                                       "project": "SymphonyKillChord", "paths": ["Assets/"]})
             assert claim["ok"]
-            bad = mcp_server.call_tool("hub_sync", {"action": "claim", "agent": "codex",
+            bad = mcp_server.call_tool("hub_sync", {"action": "claim", "agent": "codex", "cwd": "C:/wt/b",
                                                     "project": "SymphonyKillChord", "paths": ["Assets/X"]})
             assert bad["conflict"]["agent"] == "claude"
             assert mcp_server.call_tool("hub_sync", {"action": "heartbeat", "session": claim["session"],
@@ -264,6 +335,34 @@ def test_project_setup_writes_es_agent_folder_and_excludes_it_once():
         exclude = open(os.path.join(repo, ".git", "info", "exclude"), encoding="utf-8").read()
         assert exclude.count("/.es-agent/") == 1
 
+        # Registered from a linked worktree, the main working copy gets the files too.
+        assert os.path.normcase(project_setup.worktrees(os.path.join(repo, ".git"))[0]) == os.path.normcase(repo)
+        import shutil
+        shutil.rmtree(os.path.join(repo, ".es-agent"))
+        from_wt = project_setup.setup("SymphonyKillChord", wt)
+        assert os.path.isfile(os.path.join(repo, ".es-agent", "PROTOCOL.md")) and from_wt["excluded"] is False
+
+        # A project in a subfolder of a repository: excluded at its own place, in every worktree.
+        os.makedirs(os.path.join(repo, "Game"))
+        os.makedirs(os.path.join(wt, "Game"))
+        sub = project_setup.setup("Game", os.path.join(repo, "Game"))
+        assert sub["excluded"] is True and os.path.isfile(os.path.join(wt, "Game", ".es-agent", "PROTOCOL.md"))
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=repo,
+                                capture_output=True, text=True).stdout
+        assert ".es-agent" not in status, status
+
+        # An exclude file holding cp932 comments keeps its bytes and still gets the rule.
+        other = os.path.join(sb.dir, "Other")
+        os.makedirs(other)
+        _git("init", "-q", cwd=other)
+        path = os.path.join(other, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write("# 日本語のコメント\n".encode("cp932"))
+        assert project_setup.setup("Other", other)["excluded"] is True
+        raw = open(path, "rb").read()
+        assert raw.startswith("# 日本語のコメント\n".encode("cp932")) and raw.endswith(b"/.es-agent/\n")
+
         plain = tempfile.mkdtemp(dir=sb.dir)  # not a Git folder: files only
         assert "excluded" not in project_setup.setup("就活", plain)
         assert project_setup.setup("就活", None)["skipped"]
@@ -276,7 +375,7 @@ def test_control_panel_api_and_event_stream():
     with Sandbox(copy_real=False) as sb, patch.object(server, "CFG", sb.cfg), \
             patch.object(server, "AGENT_STREAM_POLL", 0.05), patch.object(server, "AGENT_STREAM_MAX", 1.0):
         _projects()
-        s = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/Audio/"], git_branch="feat/a")
+        s = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/Audio/"], git_branch="feat/a", cwd="C:/wt/a")
         app = server.Server(("127.0.0.1", 0), server.Handler)
         thread = threading.Thread(target=app.serve_forever, daemon=True)
         thread.start()

@@ -24,10 +24,16 @@ import db  # noqa: E402
 CONFLICT = 3
 
 
+# Set by a Git hook or a parent Git process, these would make `git -C cwd` answer for another repository.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES")
+
+
 def _branch(cwd):
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
     try:
         out = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
-                             text=True, timeout=5)
+                             text=True, timeout=5, env=env)
         return out.stdout.strip() if out.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -80,11 +86,7 @@ def run(argv):
     if a.cmd == "peers":
         return agent_hub.peers(a.project, cwd=cwd, agent=a.agent)
     if a.cmd == "memo":
-        project = a.project
-        if not project and not a.session:
-            with db.connect() as con:
-                project = agent_hub._project(con, None, cwd)["name"]
-        return agent_hub.memo(project, a.agent, a.message, session_id=a.session)
+        return agent_hub.memo(a.project, a.agent, a.message, session_id=a.session, cwd=cwd)
     if a.cmd == "heartbeat":
         return agent_hub.heartbeat(a.session, status="waiting_user" if a.waiting else "working", ttl_min=a.ttl)
     if a.cmd == "done":
@@ -103,7 +105,8 @@ def main(argv=None):
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     if result.get("conflict"):
         return CONFLICT
-    return 1 if result.get("error") else 0
+    failed = result.get("error") or any(p.get("error") for p in result.get("projects") or [])
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

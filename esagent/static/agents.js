@@ -15,7 +15,7 @@
   }
 
   // Pure: the panel's HTML for a snapshot ({agents, notices}); tests/test_agents_panel.js runs it.
-  function renderAgents(snap, nowMs) {
+  function renderAgents(snap, nowMs, notesOpen = false) {
     const agents = (snap && snap.agents) || [];
     const notices = (snap && snap.notices) || [];
     if (!agents.length && !notices.length) return "";
@@ -31,7 +31,7 @@
         <div class="row"><button class="ghost" data-agent-release="${escA(a.session_id)}" title="異常終了したセッションのロックを外す">強制解放</button></div>
       </div>`;
     }).join("");
-    const notes = notices.length ? `<details class="agent-notes"><summary>連絡（${notices.length}）</summary>` +
+    const notes = notices.length ? `<details class="agent-notes"${notesOpen ? " open" : ""}><summary>連絡（${notices.length}）</summary>` +
       notices.map((n) => `<div class="m"><b>${escA(n.from_agent)}</b>（${escA(n.project)}）${escA(n.message)}</div>`).join("") +
       `</details>` : "";
     return rows + notes;
@@ -40,15 +40,27 @@
   let last = null;
   let source = null;
   let poll = null;
+  let notesOpen = false;
+  let painted = "";
 
   function paint() {
     const box = document.getElementById("agents");
     const head = document.getElementById("agents-head");
     if (!box) return;
-    const html = renderAgents(last, Date.now());
+    const notes = box.querySelector(".agent-notes");
+    if (notes) notesOpen = notes.open;
+    const html = renderAgents(last, Date.now(), notesOpen);
+    if (html === painted) return; // nothing moved: keep the DOM (and focus) as it is
+    const focused = document.activeElement && box.contains(document.activeElement)
+      ? document.activeElement.getAttribute("data-agent-release") : null;
     box.innerHTML = html;
+    painted = html;
     box.hidden = !html;
     if (head) head.hidden = !html;
+    if (focused) {
+      const again = Array.from(box.querySelectorAll("[data-agent-release]")).find((b) => b.dataset.agentRelease === focused);
+      if (again) again.focus();
+    }
   }
 
   async function fetchOnce() {
@@ -71,11 +83,24 @@
     setInterval(paint, 30000); // elapsed times move on even when nothing changes
   }
 
+  function tell(msg) {
+    if (window.Es && window.Es.say) window.Es.say(msg, { ms: 6000 });
+    else alert(msg);
+  }
+
   async function release(sessionId) {
     if (!confirm(`${sessionId} のロックを外しますか？（タスクはそのまま残ります）`)) return;
-    await fetch(`/api/agents/${encodeURIComponent(sessionId)}/release`, {
-      method: "POST", headers: { "Content-Type": "application/json", "X-EsAgent": "1" }, body: "{}",
-    });
+    let r;
+    try {
+      r = await fetch(`/api/agents/${encodeURIComponent(sessionId)}/release`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-EsAgent": "1" }, body: "{}",
+      });
+    } catch (e) { return tell("E.S. Agent のサーバーに接続できず、ロックを外せませんでした。"); }
+    if (!r.ok) {
+      let why = `HTTP ${r.status}`;
+      try { why = (await r.json()).error || why; } catch (e) { /* not JSON */ }
+      return tell(`ロックを外せませんでした: ${why}`);
+    }
     fetchOnce();
   }
 

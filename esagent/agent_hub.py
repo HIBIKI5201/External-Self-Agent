@@ -16,6 +16,7 @@ Paths are compared case-insensitively with / separators, by whole path component
 import datetime as dt
 import json
 import os
+import posixpath
 import re
 import secrets
 
@@ -45,14 +46,17 @@ def _iso(t):
 
 
 def norm_path(path):
-    """'.\\Assets\\Scripts\\Audio\\' -> 'assets/scripts/audio'. '', '.', '/', '*' -> WHOLE."""
-    p = str(path or "").strip().strip('"').replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    p = re.sub(r"/+", "/", p).strip("/")
+    """'.\\Assets\\Scripts\\Audio\\' -> 'assets/scripts/audio'. '', '.', '/', '*' -> WHOLE.
+    Inner '.' and '..' are resolved ('Assets/./Audio' is 'assets/audio'); a path leaving the project is refused."""
+    p = str(path or "").strip().strip('"').replace("\\", "/").strip("/")
     if p in ("", ".", "*"):
         return WHOLE
-    return p.casefold()
+    p = posixpath.normpath(p)
+    if p == "..":
+        raise HubError(f"path outside the project: {path}")
+    if p.startswith("../") or re.match(r"^[A-Za-z]:", p):
+        raise HubError(f"path outside the project: {path}")
+    return WHOLE if p == "." else p.casefold()
 
 
 def norm_paths(paths):
@@ -76,10 +80,27 @@ def paths_overlap(a, b):
     return pa[:n] == pb[:n]
 
 
+def worktree_root(path):
+    """The top of the Git working copy that contains path (the nearest folder with .git), or the path itself."""
+    here = os.path.normpath(os.path.abspath(path))
+    if not os.path.isdir(here):  # not on this PC (or not yet): compare the path as given
+        return here
+    probe = here
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            return probe
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return here
+        probe = parent
+
+
 def _same_dir(a, b):
+    """Both inside the same working copy (a subfolder of it counts as the same)."""
     if not a or not b:
         return False
-    return os.path.normcase(os.path.normpath(a)).rstrip("\\/") == os.path.normcase(os.path.normpath(b)).rstrip("\\/")
+    key = lambda p: os.path.normcase(worktree_root(p)).rstrip("\\/")
+    return key(a) == key(b)
 
 
 def _project(con, name, cwd=None):
@@ -134,8 +155,8 @@ def _notice(n):
 def _unread(con, project, agent, after_id):
     rows = con.execute(
         "SELECT * FROM agent_notices WHERE project = ? AND from_agent != ? AND id > ? "
-        "ORDER BY id DESC LIMIT ?", (project, agent, after_id, NOTICE_LIMIT)).fetchall()
-    return [dict(r) for r in reversed(rows)]
+        "ORDER BY id LIMIT ?", (project, agent, after_id, NOTICE_LIMIT)).fetchall()
+    return [dict(r) for r in rows]  # oldest first: the rest come with the next claim or peers
 
 
 def _seen(con, project, agent):
@@ -179,6 +200,8 @@ def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_bran
         purge(con, now)
         proj = _project(con, project, cwd)
         name, unity = proj["name"], proj["kind"] == "unity"
+        if unity and not cwd:  # the caller's worktree, never the MCP server's own folder
+            raise HubError("cwd (the worktree you edit in) is required for a Unity project")
         if task_id is not None and not con.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
             raise HubError(f"task not found: {task_id}")
         live = [s for s in _live(con, name, now) if s["session_id"] != session_id]
@@ -236,12 +259,15 @@ def heartbeat(session_id, status=None, ttl_min=DEFAULT_TTL_MIN):
         s = _session(con, session_id)
         if s["status"] == "done":
             raise HubError(f"session already released: {session_id}")
-        con.execute("UPDATE agent_sessions SET status = COALESCE(?, status), last_heartbeat = ?, expires_at = ? "
-                    "WHERE session_id = ?", (status, _iso(now), _iso(now + dt.timedelta(minutes=ttl)), session_id))
+        cur = con.execute("UPDATE agent_sessions SET status = COALESCE(?, status), last_heartbeat = ?, expires_at = ? "
+                          "WHERE session_id = ? AND status != 'done'",
+                          (status, _iso(now), _iso(now + dt.timedelta(minutes=ttl)), session_id))
+        if not cur.rowcount:  # released meanwhile (from the screen): never bring it back
+            raise HubError(f"session already released: {session_id}")
     return {"ok": True, "session": session_id, "status": status or s["status"]}
 
 
-def memo(project, from_agent, message, session_id=None):
+def memo(project, from_agent, message, session_id=None, cwd=None):
     """Leave a short note for the other agents of the project; extends the sender's live sessions."""
     agent = str(from_agent or "").strip()[:40]
     text = re.sub(r"\s+", " ", str(message or "")).strip()
@@ -253,7 +279,7 @@ def memo(project, from_agent, message, session_id=None):
     with db.connect() as con:
         if session_id and not project:
             project = _session(con, session_id)["project"]
-        name = _project(con, project)["name"]
+        name = _project(con, project, cwd)["name"]
         cur = con.execute("INSERT INTO agent_notices(project, from_agent, message, created_at, expires_at) "
                           "VALUES(?, ?, ?, ?, ?)", (name, agent, text, _iso(now),
                                                      _iso(now + dt.timedelta(hours=NOTICE_TTL_HOURS))))
@@ -262,9 +288,9 @@ def memo(project, from_agent, message, session_id=None):
         for s in con.execute(f"SELECT session_id, last_heartbeat, expires_at FROM agent_sessions "
                              f"WHERE {mine} AND status != 'done'", args).fetchall():
             ttl = dt.datetime.fromisoformat(s["expires_at"]) - dt.datetime.fromisoformat(s["last_heartbeat"])
-            con.execute("UPDATE agent_sessions SET last_heartbeat = ?, expires_at = ?, "
-                        "seen_notice_id = MAX(seen_notice_id, ?) WHERE session_id = ?",
-                        (_iso(now), _iso(now + max(ttl, dt.timedelta(minutes=1))), cur.lastrowid, s["session_id"]))
+            # Only the lease: notes count as read when claim or peers has returned them.
+            con.execute("UPDATE agent_sessions SET last_heartbeat = ?, expires_at = ? WHERE session_id = ?",
+                        (_iso(now), _iso(now + max(ttl, dt.timedelta(minutes=1))), s["session_id"]))
     return {"ok": True, "id": cur.lastrowid, "project": name}
 
 
@@ -292,12 +318,33 @@ def release(session_id, summary="", task_done=True, notify=True):
     now = _now()
     with db.connect() as con:
         s = _session(con, session_id)
-        if s["status"] == "done":
-            return {"ok": True, "session": session_id, "already": True}
-        con.execute("UPDATE agent_sessions SET status = 'done', locked_paths = '[]', last_heartbeat = ?, "
-                    "expires_at = ? WHERE session_id = ?",
-                    (_iso(now), _iso(now + dt.timedelta(hours=DONE_KEEP_HOURS)), session_id))
-    out = {"ok": True, "session": session_id}
+        # Whoever moves it to done does the rest; a second, concurrent release stops here.
+        won = con.execute("UPDATE agent_sessions SET status = 'done', last_heartbeat = ?, expires_at = ? "
+                          "WHERE session_id = ? AND status != 'done'",
+                          (_iso(now), _iso(now + dt.timedelta(hours=DONE_KEEP_HOURS)), session_id)).rowcount
+    if not won:
+        return {"ok": True, "session": session_id, "already": True}
+    try:
+        out = _record_release(s, summary, task_done)
+    except Exception:
+        # Nothing was recorded: put the session back as it was, so the release can be retried.
+        with db.connect() as con:
+            con.execute("UPDATE agent_sessions SET status = ?, expires_at = ? WHERE session_id = ?",
+                        (s["status"], s["expires_at"], session_id))
+        raise
+    with db.connect() as con:
+        con.execute("UPDATE agent_sessions SET locked_paths = '[]' WHERE session_id = ?", (session_id,))
+    if out.pop("changed", False):
+        local_api.poke()
+    if notify:
+        what = summary[:120] if summary else "作業を終えたよ"
+        out["notified"] = local_api.notify_es(f"{s['project']}: {what}", s["agent_name"]).get("delivered_live", False)
+    return out
+
+
+def _record_release(s, summary, task_done):
+    """The summary goes on the handoff or the task. Raises if it could not be written."""
+    out = {"ok": True, "session": s["session_id"]}
     changed = False
     if s.get("handoff_id"):
         h = db.complete_handoff(s["handoff_id"], summary or "完了", task_done=task_done)
@@ -312,11 +359,7 @@ def release(session_id, summary="", task_done=True, notify=True):
             out["read_only"] = True
         out["task"] = {"id": s["task_id"], "status": t["status"]} if t else None
         changed = bool(t)
-    if changed:
-        local_api.poke()
-    if notify:
-        what = summary[:120] if summary else "作業を終えたよ"
-        out["notified"] = local_api.notify_es(f"{s['project']}: {what}", s["agent_name"]).get("delivered_live", False)
+    out["changed"] = changed
     return out
 
 

@@ -26,3 +26,8 @@ for (const part of ['claude-unity', '確認待ち', 'SymphonyKillChord', '⎇ fe
 assert(!html.includes('<b>IBeatSync'), 'notes from agents are escaped');
 assert(html.includes('&lt;b&gt;IBeatSync'));
 console.log('agents panel tests passed');
+// The notes stay open across a repaint (#355 review).
+const snap = { agents: [], notices: [{ from_agent: 'a', project: 'P', message: 'm' }] };
+assert(renderAgents(snap, now, true).includes('<details class="agent-notes" open>'));
+assert(!renderAgents(snap, now, false).includes(' open>'));
+console.log('agents panel notes state tests passed');
