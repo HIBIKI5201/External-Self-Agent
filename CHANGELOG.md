@@ -6,6 +6,7 @@ PR ごとに「未リリース」へ追記し、版を上げるときに見出�
 ## [未リリース]
 
 ### 追加
+- 並列エージェント管制ハブを追加した。Claude Code / Codex / Gemini CLI などが着手前に `claim` でタスクとパスのロックを取り、重なれば 1 行の衝突情報で止まる。完了の `done` でタスク更新・ロック解放・黒猫への通知をまとめて行う。軽量 CLI（`esagent/agent_cli.py`）、MCP の `--mode worker`（6 ツール）と空白なし JSON、プロジェクトへの `.es-agent/` 自動設置、右ペインの「稼働中のエージェント」（SSE で更新・強制解放）を含む（#355）。
 - Es が記録から見たキミの傾向（チャットを終える時刻・タスクを終えることが多い時間帯）を `/profile` で根拠つきで見られるようにし、違っていれば直せて、消すと作り直さない。デスクトップの猫の「もう遅いね」は、普段終わる時刻を過ぎてから言う（#141）。
 - Google Contacts（読み取り専用 `/contacts`・誕生日確認）と、Google Keep 代替となる Google ToDo 同期クイックメモ（`/inbox`）を追加した（#321）。
 - Google Drive / Docs / Sheets 統合を追加した。最小権限（`drive.readonly`, `drive.file`）でファイル検索（`/drive`）・Docs/Sheets テキスト抽出・日次ログの Google Docs 書き出しを行える（#319）。

@@ -27,6 +27,8 @@ SCRATCH_TABLES = {
     "calendar_events",    # a copy of Google Calendar, refilled by every sync
     "gmail_messages",     # a copy of unread/important Gmail headers, refilled by sync (#318)
     "google_contacts",    # a copy of Google Contacts, refilled by sync (#321)
+    "agent_sessions",     # which coding agents work where; expires by TTL (#355)
+    "agent_notices",      # short notes between coding agents; expire after a day (#355)
 }
 DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",

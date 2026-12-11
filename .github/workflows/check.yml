@@ -21,7 +21,7 @@ jobs:
       - name: Python syntax
         run: python -m compileall -q esagent tests
       - name: JavaScript syntax
-        run: node --check esagent/static/companion.js && node --check esagent/static/listen.js && node --check esagent/static/calendar.js
+        run: node --check esagent/static/companion.js && node --check esagent/static/listen.js && node --check esagent/static/calendar.js && node --check esagent/static/agents.js
       - name: Chat queue retry tests
         run: node tests/test_chat_queue.js
       - name: Voice chat echo tests
@@ -34,6 +34,8 @@ jobs:
         run: node tests/test_task_fold.js
       - name: Narrow window layout tests
         run: node tests/test_layout_toggle.js
+      - name: Agent control panel tests
+        run: node tests/test_agents_panel.js
       - name: JSON files
         shell: bash
         run: for f in config.example.json spec/domains/*.json .claude/settings.json; do python -m json.tool "$f" > /dev/null || exit 1; done

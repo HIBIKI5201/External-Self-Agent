@@ -2,25 +2,29 @@
 
 Registered as `esagent` for Claude Code, Codex, Antigravity, and Gemini CLI.
 Speaks newline-delimited JSON-RPC 2.0 over stdio.
+
+Modes (#355): `--mode full` (default) lists every tool; `--mode worker` lists only the six a coding
+agent needs, with short descriptions, so the schema it pays for on every turn is about half.
+Answers are compact JSON (no indentation), and list_tasks returns summaries without notes.
 """
 import datetime as dt
 import json
 import os
 import sys
 import traceback
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import agent_hub  # noqa: E402
 import db  # noqa: E402
-import utterances  # noqa: E402
+import local_api  # noqa: E402
 
 PROTOCOL_VERSION = "2025-06-18"
 
 TOOLS = [
     {
         "name": "list_tasks",
-        "description": "EsAgent のタスク一覧を返す。project で絞り込み可能。",
+        "description": "EsAgent のタスク一覧（id・タイトル・状態・締切・プロジェクトだけ）を返す。メモは get_task で。project で絞り込み可能。",
         "inputSchema": {"type": "object", "properties": {
             "include_done": {"type": "boolean", "description": "完了済みも含める"},
             "project": {"type": "string", "description": "プロジェクト名（部分一致）"},
@@ -105,27 +109,97 @@ TOOLS = [
             "source_ai": {"type": "string", "description": "呼び出し元 AI 名（例: claude, codex, antigravity, gemini）"},
         }, "required": ["message"]},
     },
+    {
+        "name": "hub_sync",
+        "description": ("並列作業の管制。action=claim: 編集前に1回（task_id・paths の衝突があれば ok:false で止まる。"
+                        "なければ session・peers・notices が返る）。memo: 他のエージェントへの200字以内の連絡。"
+                        "heartbeat: 延長・status=waiting_user。peers: 稼働状況。release: 完了時に1回（タスク更新・ロック解放・Es へ通知）。"),
+        "inputSchema": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["claim", "memo", "heartbeat", "peers", "release"]},
+            "agent": {"type": "string", "description": "エージェント名（例: claude-unity）"},
+            "project": {"type": "string", "description": "EsAgent のプロジェクト名（省略時は cwd から推定）"},
+            "task_id": {"type": "integer"},
+            "handoff_id": {"type": "integer"},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "編集するパス（ディレクトリは前方一致）"},
+            "cwd": {"type": "string", "description": "作業ディレクトリ（worktree の絶対パス）"},
+            "git_branch": {"type": "string"},
+            "ttl_min": {"type": "integer", "description": "ロックの有効分数（既定 30）"},
+            "session": {"type": "string", "description": "claim が返した session"},
+            "status": {"type": "string", "enum": ["working", "waiting_user"]},
+            "message": {"type": "string", "description": "memo の本文（200字以内）"},
+            "summary": {"type": "string", "description": "release の作業要約"},
+            "task_done": {"type": "boolean", "description": "release でタスクを完了にするか（既定 true）"},
+            "notify": {"type": "boolean", "description": "release で黒猫 Es に知らせるか（既定 true）"},
+        }, "required": ["action"]},
+    },
 ]
+
+# The worker mode's tools, with descriptions cut to what a coding agent needs (#355).
+WORKER_DESCRIPTIONS = {
+    "list_tasks": "タスク一覧（要約のみ）。project で絞り込み。",
+    "get_task": "タスク1件の詳細とメモ。",
+    "update_task": "タスク更新。notes_append はメモ追記。",
+    "complete_handoff": "引き継ぎ（handoff_id）の結果を記録。",
+    "hub_sync": ("並列作業の管制。claim=編集前に1回（衝突なら ok:false で止まる）、memo=他者への200字連絡、"
+                 "heartbeat=延長、peers=稼働状況、release=完了時に1回。"),
+    "notify_es": "黒猫 Es に進捗・完了を知らせる（200字以内）。",
+}
+MODES = ("full", "worker")
+MODE = "full"
+
+
+def _strip_descriptions(schema):
+    """The worker mode keeps property names and types; per-property descriptions go."""
+    out = {k: v for k, v in schema.items() if k != "properties"}
+    if "properties" in schema:
+        out["properties"] = {name: {k: v for k, v in prop.items() if k != "description"}
+                             for name, prop in schema["properties"].items()}
+    return out
+
+
+def tools(mode=None):
+    mode = mode or MODE
+    if mode == "worker":
+        by_name = {t["name"]: t for t in TOOLS}
+        return [{"name": n, "description": d, "inputSchema": _strip_descriptions(by_name[n]["inputSchema"])}
+                for n, d in WORKER_DESCRIPTIONS.items()]
+    return TOOLS
 
 
 MUTATING_TOOLS = {"add_task", "update_task", "complete_handoff", "add_memory"}
+TASK_SUMMARY = ("id", "title", "status", "due", "project")
 
 
 def _post_local(path, payload):
     """POST to the running EsAgent server; returns True if delivered."""
-    try:
-        port = db.load_config()["port"]
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}{path}",
-            data=raw,
-            method="POST",
-            headers={"X-EsAgent": "1", "Content-Type": "application/json"},
-        )
-        urllib.request.urlopen(req, timeout=1.5).close()
-        return True
-    except Exception:
-        return False
+    return local_api.post(path, payload)
+
+
+def dumps(result):
+    """Compact JSON: indentation and spaces after separators cost tokens on every answer (#355)."""
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+def _hub(args):
+    action = args.get("action")
+    if action == "claim":
+        return agent_hub.claim(args.get("agent"), project=args.get("project"), task_id=args.get("task_id"),
+                               paths=args.get("paths"), cwd=args.get("cwd"), git_branch=args.get("git_branch"),
+                               ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN,
+                               session_id=args.get("session"), handoff_id=args.get("handoff_id"))
+    if action == "memo":
+        return agent_hub.memo(args.get("project"), args.get("agent"), args.get("message"),
+                              session_id=args.get("session"))
+    if action == "heartbeat":
+        return agent_hub.heartbeat(args["session"], status=args.get("status"),
+                                   ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN)
+    if action == "peers":
+        return agent_hub.peers(args.get("project"), cwd=args.get("cwd"), agent=args.get("agent"))
+    if action == "release":
+        return agent_hub.release(args["session"], args.get("summary", ""),
+                                 task_done=args.get("task_done", True) is not False,
+                                 notify=args.get("notify", True) is not False)
+    raise ValueError("action must be claim, memo, heartbeat, peers or release")
 
 
 def poke_server():
@@ -135,7 +209,9 @@ def poke_server():
 
 def call_tool(name, args):
     if name == "list_tasks":
-        return db.list_tasks(include_done=bool(args.get("include_done")), project=args.get("project"))
+        # Summaries only: notes can be long and are fetched with get_task when needed (#355).
+        return [{k: t[k] for k in TASK_SUMMARY if t.get(k) not in (None, "")}
+                for t in db.list_tasks(include_done=bool(args.get("include_done")), project=args.get("project"))]
     if name == "get_task":
         t = db.get_task(args["task_id"])
         if t and t["read_only"]:
@@ -188,15 +264,13 @@ def call_tool(name, args):
             ).fetchall()
         return [dict(r) for r in rows]
     if name == "notify_es":
-        msg = str(args.get("message") or "").strip()[:200]
-        if not msg:
-            return {"error": "message is required"}
-        src = str(args.get("source_ai") or "AI").strip()[:30]
-        line = f"[{src}] {msg}"
-        delivered = _post_local("/api/es/notify", {"message": line, "source_ai": src})
-        if not delivered:
-            utterances.record(line, source="system", kind="notice")
-        return {"ok": True, "delivered_live": delivered, "message": line}
+        return local_api.notify_es(args.get("message"), args.get("source_ai") or "AI",
+                                   send=lambda path, payload: _post_local(path, payload))
+    if name == "hub_sync":
+        try:
+            return _hub(args)
+        except agent_hub.HubError as e:
+            return {"error": str(e)}
     raise KeyError(name)
 
 
@@ -209,13 +283,15 @@ def handle(msg):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": tools()}
     if method == "tools/call":
         try:
+            if params["name"] not in {t["name"] for t in tools()}:
+                raise KeyError(params["name"])
             result = call_tool(params["name"], params.get("arguments") or {})
             if params["name"] in MUTATING_TOOLS:
                 poke_server()
-            text = json.dumps(result, ensure_ascii=False, indent=1)
+            text = dumps(result)
             return {"content": [{"type": "text", "text": text}], "isError": False}
         except KeyError as e:
             return {"content": [{"type": "text", "text": f"unknown tool or missing argument: {e}"}],
@@ -225,7 +301,22 @@ def handle(msg):
     raise NotImplementedError(method)
 
 
+def _mode(argv):
+    """--mode worker / --mode=worker, else the ESAGENT_MCP_MODE environment variable, else full."""
+    mode = os.environ.get("ESAGENT_MCP_MODE") or "full"
+    for i, a in enumerate(argv):
+        if a == "--mode" and i + 1 < len(argv):
+            mode = argv[i + 1]
+        elif a.startswith("--mode="):
+            mode = a.split("=", 1)[1]
+    if mode not in MODES:
+        raise SystemExit(f"unknown mode: {mode} (choices: {', '.join(MODES)})")
+    return mode
+
+
 def main():
+    global MODE
+    MODE = _mode(sys.argv[1:])
     stdin = open(sys.stdin.fileno(), encoding="utf-8", closefd=False)
     stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", newline="\n", closefd=False)
     db.init()

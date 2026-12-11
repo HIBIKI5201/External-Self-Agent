@@ -358,7 +358,27 @@ def _v5_reminders(con):
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS reminders_event_key ON reminders(event_key) WHERE event_key IS NOT NULL")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders]
+def _v6_agent_hub(con):
+    # Which coding agents are working where right now, and short notes they leave each other (#355).
+    # Both are scratch state (conversation_jobs.SCRATCH_TABLES): rows expire and are purged.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS agent_sessions("
+        "session_id TEXT PRIMARY KEY, agent_name TEXT NOT NULL, project TEXT NOT NULL, "
+        "cwd TEXT, git_branch TEXT, task_id INTEGER, handoff_id INTEGER, "
+        "locked_paths TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'working', "
+        "seen_notice_id INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, "
+        "last_heartbeat TEXT NOT NULL, expires_at TEXT NOT NULL)"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS agent_sessions_project ON agent_sessions(project, status)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS agent_notices("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, from_agent TEXT NOT NULL, "
+        "message TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS agent_notices_project ON agent_notices(project, id)")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 

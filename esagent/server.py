@@ -18,6 +18,7 @@ sys.path.insert(0, HERE)
 
 import activity  # noqa: E402
 import admin  # noqa: E402
+import agent_hub  # noqa: E402
 import ai_hub  # noqa: E402
 import brain  # noqa: E402
 import conversation_state  # noqa: E402
@@ -39,6 +40,7 @@ import pomodoro  # noqa: E402
 import profile  # noqa: E402
 import timer_chat  # noqa: E402
 import projects  # noqa: E402
+import project_setup  # noqa: E402
 import backup  # noqa: E402
 import recurring  # noqa: E402
 import reminders  # noqa: E402
@@ -262,6 +264,40 @@ def _events(q):
     return {"events": events.since(after), "last": events.last_id()}
 
 
+AGENT_STREAM_POLL = 2.0       # seconds between looks at the hub tables for the control panel (#355)
+AGENT_STREAM_PING = 15.0      # a comment line keeps proxies and the browser from closing the stream
+AGENT_STREAM_MAX = 600.0      # the browser's EventSource reconnects by itself; no thread lives forever
+
+
+def _agents(q):
+    return agent_hub.snapshot()
+
+
+def _agent_release(body, session_id):
+    return agent_hub.force_release(session_id)
+
+
+def _project_folder_changed(body):
+    """/admin: a project's description or folder. A new folder gets `.es-agent/` (#355)."""
+    result = projects.update(int(body["id"]), description=body.get("description"), folder=body.get("folder"))
+    if body.get("folder") and CFG.get("agent_hub_setup", True):
+        try:
+            project_setup.setup(result["name"], result.get("folder"))
+        except OSError as e:
+            log.warning("es-agent setup failed for %s: %s", result["name"], e)
+    return result
+
+
+def _setup_projects():
+    """Startup: `.es-agent/` in every registered project folder (#355). Off with agent_hub_setup: false."""
+    if not CFG.get("agent_hub_setup", True):
+        return
+    try:
+        project_setup.setup_all()
+    except Exception:
+        log.exception("es-agent setup failed")
+
+
 def _admin_table(q):
     q = {k: v[0] for k, v in q.items()}
     return admin.table(q.get("name", ""), q.get("limit", 50), q.get("offset", 0))
@@ -323,6 +359,7 @@ GET = _table({
     "/api/admin/table": Route(_admin_table),
     "/api/admin/config": Route(lambda q: {"fields": admin.config(CFG), "file": db.CONFIG_PATH}),
     "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
+    "/api/agents": Route(_agents),
     "/oauth/callback": Route(_oauth_callback),
     # the browser asks on every page load; there is no icon (#209)
     "/favicon.ico": Route(lambda q: Raw(204, b"", "application/json; charset=utf-8")),
@@ -635,8 +672,8 @@ POST = _table({
     "/api/bgm/window": Route(_bgm_window),
     "/api/media": Route(_media),
     "/api/bgm": Route(_bgm),
-    "/api/admin/project": Route(lambda body: projects.update(int(body["id"]), description=body.get("description"),
-                                                             folder=body.get("folder")), syncs=True),
+    "/api/admin/project": Route(_project_folder_changed, syncs=True),
+    r"/api/agents/([A-Za-z0-9_.-]{1,80})/release": Route(_agent_release),
     "/api/admin/project/draft": Route(_project_draft, syncs=True),
     "/api/admin/config": Route(_admin_config, syncs=True),
     "/api/mode": Route(_mode),
@@ -690,6 +727,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._send(403, {"error": "forbidden"})
         url = urlparse(self.path)
+        if url.path == "/api/agents/stream":
+            return self._agent_stream()
         route = None
         try:
             route, args = find(GET, url.path)
@@ -699,6 +738,37 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(result, Raw):
             return self._send(result.code, body=result.body, ctype=result.ctype)
         self._send(200, result)
+
+    def _agent_stream(self):
+        """Server-Sent Events for the control panel (#355): the hub snapshot whenever it changes.
+        The CLI and MCP servers are other processes and write only to the database, so it is read here."""
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+            last, quiet, started = None, 0.0, time.monotonic()
+            self.wfile.write(b"retry: 3000\n\n")
+            while time.monotonic() - started < AGENT_STREAM_MAX:
+                snap = agent_hub.snapshot()
+                key = json.dumps({k: v for k, v in snap.items() if k != "now"}, ensure_ascii=False, sort_keys=True)
+                if key != last:
+                    last, quiet = key, 0.0
+                    self.wfile.write(b"data: " + json.dumps(snap, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                elif quiet >= AGENT_STREAM_PING:
+                    quiet = 0.0
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(AGENT_STREAM_POLL)
+                quiet += AGENT_STREAM_POLL
+        except (ConnectionError, OSError):
+            self.close_connection = True
+        except Exception as e:
+            self.close_connection = True
+            if not db.health.repeated(e):
+                log.exception("agent stream failed")
 
     def do_POST(self):
         # The custom header forces a CORS preflight, which we never grant, so other
@@ -888,6 +958,7 @@ def main():
     speech.promote_process_priority()
     db.init()
     db.sync_projects(CFG)
+    threading.Thread(target=_setup_projects, name="es-agent-setup", daemon=True).start()
     os.makedirs(CFG["default_folder"], exist_ok=True)
     try:
         server = Server(("127.0.0.1", CFG["port"]), Handler)

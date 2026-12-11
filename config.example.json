@@ -30,6 +30,7 @@
     }
   ],
   "linked_todos": [],
+  "agent_hub_setup": true,
   "default_folder": "C:\\ESAgent\\workspace",
   "edge_path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
   "bgm": [
