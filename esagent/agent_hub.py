@@ -318,27 +318,20 @@ def peers(project=None, cwd=None, agent=None):
 
 
 def release(session_id, summary="", task_done=True, notify=True):
-    """Work finished: free the locks, record the summary on the task (or handoff), tell the cat."""
+    """Work finished: free the locks, record the summary on the task (or handoff), tell the cat.
+    The session's end and the task's record are one transaction: if the record fails, the lock is still
+    held and nothing was written, so the release can simply be retried; a second release finds it done."""
     summary = re.sub(r"\s+", " ", str(summary or "")).strip()[:1000]
     now = _now()
     with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")  # read the status and end the session with no one in between
         s = _session(con, session_id)
-        # Whoever moves it to done does the rest; a second, concurrent release stops here.
-        won = con.execute("UPDATE agent_sessions SET status = 'done', last_heartbeat = ?, expires_at = ? "
-                          "WHERE session_id = ? AND status != 'done'",
-                          (_iso(now), _iso(now + dt.timedelta(hours=DONE_KEEP_HOURS)), session_id)).rowcount
-    if not won:
-        return {"ok": True, "session": session_id, "already": True}
-    try:
-        out = _record_release(s, summary, task_done)
-    except Exception:
-        # Nothing was recorded: put the session back as it was, so the release can be retried.
-        with db.connect() as con:
-            con.execute("UPDATE agent_sessions SET status = ?, expires_at = ? WHERE session_id = ?",
-                        (s["status"], s["expires_at"], session_id))
-        raise
-    with db.connect() as con:
-        con.execute("UPDATE agent_sessions SET locked_paths = '[]' WHERE session_id = ?", (session_id,))
+        if s["status"] == "done":
+            return {"ok": True, "session": session_id, "already": True}
+        out = _record_release(con, s, summary, task_done)
+        con.execute("UPDATE agent_sessions SET status = 'done', locked_paths = '[]', last_heartbeat = ?, "
+                    "expires_at = ? WHERE session_id = ?",
+                    (_iso(now), _iso(now + dt.timedelta(hours=DONE_KEEP_HOURS)), session_id))
     if out.pop("changed", False):
         local_api.poke()
     if notify:
@@ -347,20 +340,20 @@ def release(session_id, summary="", task_done=True, notify=True):
     return out
 
 
-def _record_release(s, summary, task_done):
-    """The summary goes on the handoff or the task. Raises if it could not be written."""
+def _record_release(con, s, summary, task_done):
+    """The summary goes on the handoff or the task, inside the release's transaction."""
     out = {"ok": True, "session": s["session_id"]}
     changed = False
     if s.get("handoff_id"):
-        h = db.complete_handoff(s["handoff_id"], summary or "完了", task_done=task_done)
+        h = db.complete_handoff(s["handoff_id"], summary or "完了", task_done=task_done, con=con)
         out["handoff"] = bool(h)
         changed = bool(h)
     elif s.get("task_id"):
         note = f"[{s['agent_name']}] {summary}" if summary else f"[{s['agent_name']}] 作業を終えた"
         try:
-            t = db.update_task(s["task_id"], status="done" if task_done else None, notes_append=note)
+            t = db.update_task(s["task_id"], status="done" if task_done else None, notes_append=note, con=con)
         except db.ReadOnlyTask:  # completed in its own file; the report still goes on the task
-            t = db.update_task(s["task_id"], notes_append=note)
+            t = db.update_task(s["task_id"], notes_append=note, con=con)
             out["read_only"] = True
         out["task"] = {"id": s["task_id"], "status": t["status"]} if t else None
         changed = bool(t)

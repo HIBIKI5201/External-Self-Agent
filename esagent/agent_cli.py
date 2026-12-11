@@ -105,7 +105,7 @@ def main(argv=None):
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     if result.get("conflict"):
         return CONFLICT
-    failed = result.get("error") or any(p.get("error") for p in result.get("projects") or [])
+    failed = "error" in result or any("error" in p for p in result.get("projects") or [])
     return 1 if failed else 0
 
 

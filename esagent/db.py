@@ -663,40 +663,47 @@ class ReadOnlyTask(ValueError):
 
 
 def update_task(task_id, title=None, status=None, due=None, project=None, notes_append=None, notes=None,
-                source=None):
+                source=None, con=None):
     """None means "leave unchanged"; due="" clears the due date; notes replaces, notes_append appends.
-    A read-only task's status cannot move to or from done unless source="linked" (raises ReadOnlyTask)."""
-    with connect() as con:
-        task = _task(con, task_id)
-        if not task:
-            return None
-        if (task.get("read_only") and source != "linked" and status in STATUSES and status != task["status"]
-                and "done" in (status, task["status"])):
-            raise ReadOnlyTask(task)
-        # Only fields whose value changes are written: an unchanged update keeps rev and updated_at,
-        # so it neither syncs to Google again nor reorders "recently done" (#200).
-        sets, args = [], []
-        if title and title.strip() != task["title"]:
-            sets.append("title = ?"); args.append(title.strip())
-        if status in STATUSES and status != task["status"]:
-            sets.append("status = ?"); args.append(status)
-        if due is not None and valid_date(due) != (task["due"] or None):
-            sets.append("due = ?"); args.append(valid_date(due))
-        if project:
-            p = find_project(con, project)
-            if p and p["id"] != task["project_id"]:
-                sets.append("project_id = ?"); args.append(p["id"])
-        if notes is not None and notes.strip() != (task["notes"] or ""):
-            sets.append("notes = ?"); args.append(notes.strip())
-        elif notes_append:
-            stamp = dt.datetime.now().strftime("%m/%d %H:%M")
-            joined = (task["notes"] + "\n" if task["notes"] else "") + f"[{stamp}] {notes_append.strip()}"
-            sets.append("notes = ?"); args.append(joined)
-        if sets:
-            sets.append("rev = rev + 1")
-            sets.append("updated_at = ?"); args.append(dt.datetime.now().isoformat(timespec="microseconds"))
-            con.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*args, task_id))
-        return _task(con, task_id)
+    A read-only task's status cannot move to or from done unless source="linked" (raises ReadOnlyTask).
+    con: write inside the caller's open transaction (the agent hub's release, #355)."""
+    if con is None:
+        with connect() as own:
+            return _update_task(own, task_id, title, status, due, project, notes_append, notes, source)
+    return _update_task(con, task_id, title, status, due, project, notes_append, notes, source)
+
+
+def _update_task(con, task_id, title, status, due, project, notes_append, notes, source):
+    task = _task(con, task_id)
+    if not task:
+        return None
+    if (task.get("read_only") and source != "linked" and status in STATUSES and status != task["status"]
+            and "done" in (status, task["status"])):
+        raise ReadOnlyTask(task)
+    # Only fields whose value changes are written: an unchanged update keeps rev and updated_at,
+    # so it neither syncs to Google again nor reorders "recently done" (#200).
+    sets, args = [], []
+    if title and title.strip() != task["title"]:
+        sets.append("title = ?"); args.append(title.strip())
+    if status in STATUSES and status != task["status"]:
+        sets.append("status = ?"); args.append(status)
+    if due is not None and valid_date(due) != (task["due"] or None):
+        sets.append("due = ?"); args.append(valid_date(due))
+    if project:
+        p = find_project(con, project)
+        if p and p["id"] != task["project_id"]:
+            sets.append("project_id = ?"); args.append(p["id"])
+    if notes is not None and notes.strip() != (task["notes"] or ""):
+        sets.append("notes = ?"); args.append(notes.strip())
+    elif notes_append:
+        stamp = dt.datetime.now().strftime("%m/%d %H:%M")
+        joined = (task["notes"] + "\n" if task["notes"] else "") + f"[{stamp}] {notes_append.strip()}"
+        sets.append("notes = ?"); args.append(joined)
+    if sets:
+        sets.append("rev = rev + 1")
+        sets.append("updated_at = ?"); args.append(dt.datetime.now().isoformat(timespec="microseconds"))
+        con.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*args, task_id))
+    return _task(con, task_id)
 
 
 # ---- messages ---------------------------------------------------------------
@@ -849,14 +856,21 @@ def list_handoffs(statuses=("ready", "opened"), limit=20):
         return [dict(r) for r in con.execute(sql, (*statuses, limit))]
 
 
-def complete_handoff(handoff_id, summary, task_done=True):
-    h = get_handoff(handoff_id)
-    if not h:
+def complete_handoff(handoff_id, summary, task_done=True, con=None):
+    """con: inside the caller's open transaction (the agent hub's release, #355)."""
+    if con is None:
+        with connect() as own:
+            return complete_handoff(handoff_id, summary, task_done, con=own)
+    row = con.execute(HANDOFF_SELECT + " WHERE h.id = ?", (handoff_id,)).fetchone()
+    if not row:
         return None
-    set_handoff(handoff_id, status="done", result=summary)
+    h = dict(row)
+    con.execute("UPDATE handoffs SET status = ?, result = ?, updated_at = ? WHERE id = ?",
+                ("done", summary, now(), handoff_id))
     note = f"Claude Code (handoff #{handoff_id}): {summary}"
     try:
-        update_task(h["task_id"], status="done" if task_done else "doing", notes_append=note)
+        update_task(h["task_id"], status="done" if task_done else "doing", notes_append=note, con=con)
     except ReadOnlyTask:  # the work is reported; the task itself is completed in its file
-        update_task(h["task_id"], notes_append=note)
-    return get_handoff(handoff_id)
+        update_task(h["task_id"], notes_append=note, con=con)
+    row = con.execute(HANDOFF_SELECT + " WHERE h.id = ?", (handoff_id,)).fetchone()
+    return dict(row) if row else None

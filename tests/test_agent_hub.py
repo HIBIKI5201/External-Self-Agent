@@ -142,33 +142,52 @@ def test_release_updates_task_frees_lock_and_notifies_es():
 
 
 def test_release_can_be_retried_after_the_task_write_fails():
+    """The record and the session's end are one transaction: a failed record keeps the lock and writes nothing."""
     with Sandbox(copy_real=False):
         _projects()
         task = db.add_task("再試行", project="SymphonyKillChord")
         s = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/a")
-        with patch.object(local_api, "post", return_value=True):
-            with patch.object(db, "update_task", side_effect=db.sqlite3.OperationalError("database is locked")):
+        real = db.update_task
+
+        def write_then_fail(*a, **k):
+            real(*a, **k)  # the note is written inside the transaction, then the release fails
+            raise db.sqlite3.OperationalError("database is locked")
+        with patch.object(local_api, "post", return_value=True) as post:
+            with patch.object(db, "update_task", side_effect=write_then_fail):
                 try:
                     agent_hub.release(s["session"], "要約")
                     raise AssertionError("the failure must surface")
                 except db.sqlite3.OperationalError:
                     pass
-            assert agent_hub.snapshot()["agents"][0]["session_id"] == s["session"], "still held, can be retried"
+            assert not post.called, "nothing is announced for a release that did not happen"
+            assert "要約" not in (db.get_task(task["id"])["notes"] or ""), "rolled back with the session"
+            other = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/X"], cwd="C:/wt/b")
+            assert not other["ok"], "the lock is still held after the failed release"
             r = agent_hub.release(s["session"], "要約")
         assert r["task"]["status"] == "done" and db.get_task(task["id"])["notes"].count("要約") == 1
+        assert agent_hub.release(s["session"], "要約")["already"]
+        assert db.get_task(task["id"])["notes"].count("要約") == 1
 
 
 def test_heartbeat_never_revives_a_released_session():
     with Sandbox(copy_real=False):
         _projects()
         s = agent_hub.claim("claude", "SymphonyKillChord", paths=["Assets/"], cwd="C:/wt/a")
-        agent_hub.force_release(s["session"])
-        try:
-            agent_hub.heartbeat(s["session"], status="working")
-            raise AssertionError("a released session must stay released")
-        except agent_hub.HubError:
-            pass
+        real = agent_hub._session
+
+        def read_then_released(con, sid):
+            row = real(con, sid)  # heartbeat has read "working" ...
+            with patch.object(agent_hub, "_session", real):
+                agent_hub.force_release(sid)  # ... and the person frees it from the screen before the update
+            return row
+        with patch.object(agent_hub, "_session", side_effect=read_then_released):
+            try:
+                agent_hub.heartbeat(s["session"], status="working")
+                raise AssertionError("a released session must stay released")
+            except agent_hub.HubError:
+                pass
         assert agent_hub.snapshot()["agents"] == []
+        assert agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/"], cwd="C:/wt/a")["ok"]
 
 
 def test_unread_notes_come_oldest_first_and_sending_a_memo_marks_nothing_read():
@@ -287,6 +306,10 @@ def test_cli_claim_peers_memo_done():
             assert code == 0 and d["ok"] and db.get_task(task["id"])["status"] == "done"
             code, e = _cli(["done", "--session", "nope"])
             assert code == 1 and "error" in e
+        # A setup failure without a message still fails the command.
+        with patch.object(project_setup, "setup", side_effect=OSError()):
+            code, r = _cli(["setup", "--project", "SymphonyKillChord"])
+        assert code == 1 and any("error" in p for p in r["projects"]), r
 
 
 def test_cli_runs_as_a_script():
