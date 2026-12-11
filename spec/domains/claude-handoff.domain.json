@@ -12,6 +12,9 @@
     },
     {
       "pathPattern": "(^|/)(esagent/mcp_server\\.py|tests/test_mcp_server\\.py|docs/mcp-setup\\.md)$"
+    },
+    {
+      "pathPattern": "(^|/)(esagent/(agent_hub|agent_cli|project_setup|local_api)\\.py|esagent/static/agents\\.js|tests/test_agent_hub\\.py|tests/test_agents_panel\\.js)$"
     }
   ],
   "source": "manual",

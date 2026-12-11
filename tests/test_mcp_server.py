@@ -1,4 +1,4 @@
-"""External Self MCP server tests (11 tools across tasks, memory, calendar, notify_es, #324)."""
+"""External Self MCP server tests (tasks, memory, calendar, notify_es, #324; hub_sync and worker mode in test_agent_hub, #355)."""
 import datetime as dt
 import json
 from unittest.mock import patch

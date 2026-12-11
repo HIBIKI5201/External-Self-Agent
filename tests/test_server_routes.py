@@ -14,7 +14,7 @@ import youtube
 GET_PATHS = ["/", "/index.html", "/admin", "/youtube-setup", "/api/chat/job", "/api/calendar", "/api/health",
              "/api/state", "/api/pomo", "/api/voice", "/api/events", "/api/pet", "/api/progress",
              "/api/chat/bypass", "/api/commands", "/api/admin/tables", "/api/admin/table", "/api/admin/config",
-             "/api/admin/projects", "/oauth/callback", "/favicon.ico", "/static/companion.js"]
+             "/api/admin/projects", "/api/agents", "/oauth/callback", "/favicon.ico", "/static/companion.js"]
 POST_PATHS = ["/api/calendar/connect", "/api/calendar/select", "/api/calendar/sync", "/api/calendar/add",
               "/api/youtube/connect", "/api/youtube/playlists", "/api/youtube/items", "/api/youtube/search",
               "/api/chat", "/api/tasks", "/api/tasks/7", "/api/tasks/7/delegate", "/api/handoffs/7/open",
@@ -23,7 +23,7 @@ POST_PATHS = ["/api/calendar/connect", "/api/calendar/select", "/api/calendar/sy
               "/api/focus/done", "/api/pomo", "/api/playback/open", "/api/playback/state", "/api/bgm/sync",
               "/api/bgm/window", "/api/media", "/api/bgm", "/api/admin/project", "/api/admin/project/draft",
               "/api/admin/config", "/api/mode", "/api/pet/enabled", "/api/pet/chat", "/api/pet/hearing", "/api/poke", "/api/google/connect",
-              "/api/google/sync", "/api/google/disconnect", "/api/google/resolve"]
+              "/api/google/sync", "/api/google/disconnect", "/api/google/resolve", "/api/agents/claude-20261209-a1b2/release"]
 
 
 def _handler(path="/api/x"):
