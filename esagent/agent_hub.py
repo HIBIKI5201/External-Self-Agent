@@ -129,6 +129,19 @@ def _project(con, name, cwd=None):
     raise HubError("project is required (no registered project folder contains the working directory)")
 
 
+UNITY_TOPS = ("assets", "packages", "projectsettings")
+
+
+def _from_project_top(paths, folder):
+    """Paths as seen from the project's folder. When its Unity project is in a subfolder (#359), an agent
+    working there says 'Assets/UI' and one at the top 'KillChordUnity/Assets/UI': the same place."""
+    subs = db.nested_unity(folder)
+    if len(subs) != 1:
+        return paths
+    sub = os.path.basename(subs[0]).casefold()
+    return list(dict.fromkeys(f"{sub}/{p}" if p.split("/")[0] in UNITY_TOPS else p for p in paths))
+
+
 def purge(con, now=None):
     now = _iso(now or _now())
     con.execute("DELETE FROM agent_sessions WHERE expires_at < ?", (now,))
@@ -205,6 +218,8 @@ def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_bran
         purge(con, now)
         proj = _project(con, project, cwd)
         name, unity = proj["name"], proj["kind"] == "unity"
+        if unity:
+            mine_paths = _from_project_top(mine_paths, proj["folder"])
         if unity and not cwd:  # the caller's worktree, never the MCP server's own folder
             raise HubError("cwd (the worktree you edit in) is required for a Unity project")
         if task_id is not None and not con.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():

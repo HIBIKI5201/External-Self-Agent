@@ -489,9 +489,57 @@ def _stale(project):
         (not os.path.isdir(folder) or _is_worktree(folder))
 
 
+def nested_unity(folder):
+    """The Unity projects directly inside a repository whose own top is not one (SymphonyKillChord/KillChordUnity,
+    #359). Empty for a folder that is not the main working copy of a Git repository."""
+    if not folder or not os.path.isdir(os.path.join(folder, ".git")) or os.path.isdir(os.path.join(folder, "Assets")):
+        return []
+    subs = [os.path.join(folder, s) for s in sorted(os.listdir(folder))]
+    return [p for p in subs if os.path.isdir(os.path.join(p, "Assets"))
+            and os.path.isdir(os.path.join(p, "ProjectSettings")) and not os.path.exists(os.path.join(p, ".git"))]
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _merge_into(con, child, parent):
+    """Move everything of a project into another and remove it (#359). The tasks get a new rev, so the
+    Google sync moves them to the parent's list."""
+    con.execute("UPDATE tasks SET project_id = ?, rev = rev + 1, updated_at = ? WHERE project_id = ?",
+                (parent["id"], dt.datetime.now().isoformat(timespec="microseconds"), child["id"]))
+    for table in ("agent_sessions", "agent_notices"):
+        con.execute(f"UPDATE {table} SET project = ? WHERE project = ?", (parent["name"], child["name"]))
+    if child["description"] and not parent["description"]:
+        con.execute("UPDATE projects SET description = ? WHERE id = ?", (child["description"], parent["id"]))
+    if child["glist_id"]:  # without its row the sync would import the Google list as a new project
+        con.execute("UPDATE projects SET kind = 'general', folder = NULL WHERE id = ?", (child["id"],))
+    else:
+        con.execute("DELETE FROM projects WHERE id = ?", (child["id"],))
+
+
+def _fold_nested(con):
+    """A Unity project inside a registered project's repository belongs to that project (#359): the hub
+    must see one project, or the agents in the subfolder and in the worktrees miss each other's locks.
+    Merges the rows an earlier scan made and returns the folders not to register."""
+    nested = {}
+    for p in con.execute("SELECT * FROM projects WHERE folder IS NOT NULL AND folder != ''").fetchall():
+        for sub in nested_unity(p["folder"]):
+            nested[_path_key(sub)] = p["id"]
+    for r in con.execute("SELECT * FROM projects WHERE kind = 'unity' AND folder IS NOT NULL AND folder != ''").fetchall():
+        parent_id = nested.get(_path_key(r["folder"]))
+        if parent_id and parent_id != r["id"]:
+            parent = con.execute("SELECT * FROM projects WHERE id = ?", (parent_id,)).fetchone()
+            _merge_into(con, r, parent)
+    return set(nested)
+
+
 def sync_projects(cfg):
     with connect() as con:
+        nested = _fold_nested(con)
         for name, folder in scan_unity_projects(cfg.get("project_roots", [])):
+            if _path_key(folder) in nested:
+                continue
             con.execute(
                 "INSERT INTO projects(name, kind, folder) VALUES(?, 'unity', ?) "
                 "ON CONFLICT(name) DO UPDATE SET folder = excluded.folder",

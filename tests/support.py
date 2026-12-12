@@ -92,16 +92,27 @@ class Sandbox:
         import gsync
         import handoff
         import llm
+        import project_setup
         handoff.HANDOFF_DIR = os.path.join(self.dir, "handoffs")
         llm._STATUS.clear()  # the model's state as another test's fake Ollama answered it
         self._patches = [(gsync, "run_once", gsync.run_once), (gapi, "request", gapi.request),
-                         (llm, "_post", llm._post), (llm, "chat_tools", llm.chat_tools), (gsync, "_req", gsync._req), (gsync, "_paged", gsync._paged)]
+                         (llm, "_post", llm._post), (llm, "chat_tools", llm.chat_tools), (gsync, "_req", gsync._req), (gsync, "_paged", gsync._paged),
+                         (project_setup, "_setup_one", project_setup._setup_one)]
         self.sync_once = gsync.run_once      # the real sync, for tests that use FakeTasks
         gsync.run_once = lambda: "online"    # chat code must not sync during tests
 
         def no_real_google(*a, **k):
             raise AssertionError("a test tried to call the real Google API")
         gapi.request = no_real_google
+
+        setup_one, temp = project_setup._setup_one, os.path.normcase(os.path.realpath(tempfile.gettempdir())) + os.sep
+
+        def only_temp_folders(name, folder):
+            """The sandbox DB lists this PC's real projects: never write .es-agent into their folders (#359)."""
+            if os.path.normcase(os.path.realpath(folder)).startswith(temp):
+                return setup_one(name, folder)
+            return {"project": name, "folder": folder, "written": []}
+        project_setup._setup_one = only_temp_folders
 
         orig_post = llm._post
 
