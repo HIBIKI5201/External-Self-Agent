@@ -166,9 +166,20 @@ def files(name):
 
 
 def setup(name, folder):
-    """Write `.es-agent/` into the project folder (and its worktrees). Returns what changed."""
+    """Write `.es-agent/` into the project folder (and its worktrees). Returns what changed.
+    A Unity project in a subfolder of the repository gets the same files: agents started there must
+    find the hub, under the repository's project name (#359)."""
     if not folder or not os.path.isdir(folder):
         return {"project": name, "skipped": "no folder"}
+    out = _setup_one(name, folder)
+    for sub in db.nested_unity(folder):
+        more = _setup_one(name, sub)
+        out["written"] += more["written"]
+        out["excluded"] = out.get("excluded", False) or more.get("excluded", False)
+    return out
+
+
+def _setup_one(name, folder):
     top = _git_top(folder)
     common = _git_common_dir(top) if top else None
     rel = os.path.relpath(os.path.abspath(folder), top) if common else "."
