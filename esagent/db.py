@@ -378,7 +378,27 @@ def _v6_agent_hub(con):
     con.execute("CREATE INDEX IF NOT EXISTS agent_notices_project ON agent_notices(project, id)")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub]
+def _v7_resource_locks(con):
+    # Generic exclusive resource locks (held / waiting FIFO queue) (#364).
+    # Scratch state (conversation_jobs.SCRATCH_TABLES): rows expire by TTL and are purged.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS resource_locks("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "resource_key TEXT NOT NULL, "
+        "scope TEXT NOT NULL, "
+        "project TEXT NOT NULL DEFAULT '', "
+        "owner_id TEXT NOT NULL, "
+        "agent_name TEXT NOT NULL, "
+        "status TEXT NOT NULL, "
+        "note TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL, "
+        "expires_at TEXT NOT NULL)"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS resource_locks_key ON resource_locks(scope, project, resource_key, id)")
+    con.execute("CREATE INDEX IF NOT EXISTS resource_locks_owner ON resource_locks(owner_id)")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 

@@ -89,6 +89,12 @@ python C:\ESAgent\esagent\agent_cli.py heartbeat --session <id> [--waiting]
 python C:\ESAgent\esagent\agent_cli.py done --session <id> --summary "同期修正完了・テスト通過"
 # 外部フックからの軽量通知（トークン消費ゼロ）
 python C:\ESAgent\esagent\agent_cli.py notify --agent claude --event waiting
+# 共有リソースの排他ロック・1ターンラッパー・4エージェント共通 Hook
+python C:\ESAgent\esagent\agent_cli.py lock --resource unity-editor --agent claude --wait 180
+python C:\ESAgent\esagent\agent_cli.py unlock --resource unity-editor --force
+python C:\ESAgent\esagent\agent_cli.py locks
+python C:\ESAgent\esagent\agent_cli.py run unity-editor -- dotnet test
+python C:\ESAgent\esagent\agent_cli.py hook --phase pre
 # .es-agent/ を作り直す
 python C:\ESAgent\esagent\agent_cli.py setup [--project SymphonyKillChord]
 ```
@@ -220,6 +226,104 @@ if ($LASTEXITCODE -eq 0) {
     "error": true,
     "done": true,
     "info": true
+  }
+}
+```
+
+## 汎用リソースロック（FIFO 順番待ち）＆ 4 エージェント共通 Hook（#364）
+
+`unity-editor` や `port:3000`（`npm run dev`）など、同時に 1 エージェントしか使えない共有リソースを SQLite（`resource_locks`、TTL 既定 5 分、FIFO 順番待ち）で排他制御します。MCP ツール定義を増やさず CLI と Hook のみで完結するため、エージェント側のトークン消費はゼロです。
+
+### 1. 1 ターン完結ラッパー（`es-lock` / `agent_cli.py run`）
+
+`C:\ESAgent\tools` を Windows の `PATH` に追加すると、`es-lock` コマンドで「FIFO 待機 → ロック取得 → コマンド実行 → 異常終了・Ctrl+C を含む確実な自動解放」を 1 行で行えます。
+
+```powershell
+es-lock unity-editor -- dotnet test
+es-lock port:3000 --scope global -- npm run dev
+python C:\ESAgent\esagent\agent_cli.py locks
+python C:\ESAgent\esagent\agent_cli.py unlock --resource unity-editor --force
+```
+
+### 2. 4 エージェント共通 Hook（`agent_cli.py hook`）
+
+`agent_cli.py hook --phase <pre|post|stop>` は標準入力（stdin）の JSON 形式の違い（`tool_name`/`tool_input` と Antigravity の `toolCall.name`/`toolCall.args`）を吸収し、`config.json` の `resource_hooks` に一致するツール・コマンドのときだけ自動でロック待機・解放を行います（非一致時は DB を開かず即座に終了コード 0）。
+
+`config.json` の既定 `resource_hooks`:
+
+```json
+"resource_hooks": [
+  {
+    "tool": "mcp__unity__*",
+    "resource": "unity-editor",
+    "scope": "project",
+    "ttl_min": 5,
+    "wait_sec": 180
+  },
+  {
+    "tool": "*",
+    "command_contains": "npm run dev",
+    "resource": "port:3000",
+    "scope": "global",
+    "ttl_min": 5,
+    "wait_sec": 180
+  }
+]
+```
+
+#### Claude Code（`~/.claude/settings.json`）
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase pre --agent claude", "timeout": 190 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase post --agent claude" }] }
+    ],
+    "Stop": [
+      { "matcher": "", "hooks": [{ "type": "command", "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase stop --agent claude" }] }
+    ]
+  }
+}
+```
+
+#### Codex CLI（`.codex/hooks.json` 等）
+
+Claude Code と同じ `PreToolUse` / `PostToolUse` / `Stop` を設定します。初回または設定変更時は `/hooks` で信頼承認（ハッシュ紐付け）が必要です（未承認のフックは静かにスキップされます）。
+
+#### Antigravity（`~/.gemini/config/hooks.json` または `.agents/hooks.json`）
+
+stdin はキャメルケース（`toolCall.name` / `toolCall.args`）、`timeout` は秒単位です。
+
+```json
+{
+  "PreToolUse": [
+    { "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase pre --agent antigravity", "timeout": 190 }
+  ],
+  "PostToolUse": [
+    { "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase post --agent antigravity" }
+  ],
+  "Stop": [
+    { "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase stop --agent antigravity" }
+  ]
+}
+```
+
+#### Gemini CLI（`~/.gemini/settings.json` または `.gemini/settings.json`）
+
+イベント名は `BeforeTool` / `AfterTool`、stdin は `tool_name` / `tool_input`、`timeout` は **ミリ秒** 単位です。
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase pre --agent gemini", "timeout": 190000 }] }
+    ],
+    "AfterTool": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "python C:\\ESAgent\\esagent\\agent_cli.py hook --phase post --agent gemini" }] }
+    ]
   }
 }
 ```

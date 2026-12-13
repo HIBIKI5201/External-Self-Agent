@@ -9,6 +9,7 @@ PR ごとに「未リリース」へ追記し、版を上げるときに見出�
 - 登録済みプロジェクトのリポジトリの中にある Unity プロジェクト（`SymphonyKillChord/KillChordUnity`）を、別のプロジェクトとして登録しないようにした。登録済みのものは親に統合する（タスクも移す）。エージェントハブで、サブフォルダ・リポジトリ直下・worktree のどこで作業していても、同じプロジェクトとしてロックの衝突を見つける（#359）。
 
 ### 追加
+- 汎用リソースロック（FIFO 順番待ち・TTL 失効自動パージ）と 4 エージェント共通 Hook 連携を追加した。`resource_locks` テーブル（`project`/`global` スコープ）で `unity-editor` や `port:3000` 等の共有リソースを排他制御し、`agent_cli.py` の `lock` / `unlock` / `locks` / `run`（1 ターン待機・実行・確実解放ラッパー `tools/es-lock.cmd`）/ `hook --phase <pre|post|stop>`（Claude Code / Codex CLI / Antigravity / Gemini CLI 対応、`resource_hooks` 設定一致時のみロック）を提供する（#364）。
 - 外部エージェントイベントの自動発話（TTS・吹き出し）とトークン消費ゼロ通知を追加した。`POST /api/es/notify` に `event`・`speak` と `config.json` の `ai_notify` 設定（TTS ミュート・連投クールダウン・イベント別無効化、優先イベント `waiting`/`error`/`conflict` の即時発話）を導入し、MCP の `add_task`・ハブの `claim`/衝突/`heartbeat --waiting` 初回遷移/`release` から自動通知する。Claude Code / Codex / Gemini CLI のフック向けに `esagent/agent_cli.py notify` と `docs/mcp-setup.md` の設定例を追加した（#361）。
 - リポジトリの TODO（linked_todos）から取り込んだタスクを、画面のチェック・MCP の `update_task`・エージェントハブの完了で完了・再開したとき、元の TOML の `done` の行だけを書き戻せるようにした。`config.json` の `linked_todos[]` に `"writeback": true` を置いた source だけが対象で、既定は今までどおり読み取りのみ。項目が見つからない・曖昧・直前にファイルが変わったときは書かずに失敗を返し、タスクも変えない（#357）。
 - 並列エージェント管制ハブを追加した。Claude Code / Codex / Gemini CLI などが着手前に `claim` でタスクとパスのロックを取り、重なれば 1 行の衝突情報で止まる。完了の `done` でタスク更新・ロック解放・黒猫への通知をまとめて行う。軽量 CLI（`esagent/agent_cli.py`）、MCP の `--mode worker`（6 ツール）と空白なし JSON、プロジェクトへの `.es-agent/` 自動設置、右ペインの「稼働中のエージェント」（SSE で更新・強制解放）を含む（#355）。

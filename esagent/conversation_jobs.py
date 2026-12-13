@@ -29,6 +29,7 @@ SCRATCH_TABLES = {
     "google_contacts",    # a copy of Google Contacts, refilled by sync (#321)
     "agent_sessions",     # which coding agents work where; expires by TTL (#355)
     "agent_notices",      # short notes between coding agents; expire after a day (#355)
+    "resource_locks",     # shared resource FIFO locks & queues; expire by TTL (#364)
 }
 DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
