@@ -204,7 +204,7 @@ def new_session_id(agent):
 
 
 def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_branch=None,
-          ttl_min=DEFAULT_TTL_MIN, session_id=None, handoff_id=None):
+          ttl_min=DEFAULT_TTL_MIN, session_id=None, handoff_id=None, notify=True):
     """Declare work before editing. See the module docstring for the answer's shape."""
     agent = str(agent_name or "").strip()[:40]
     if not agent:
@@ -213,6 +213,8 @@ def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_bran
     mine_paths = norm_paths(paths)
     task_id = int(task_id) if task_id not in (None, "", 0, "0") else None
     now = _now()
+    task_title = ""
+    conflict_out = None
     with db.connect() as con:
         con.execute("BEGIN IMMEDIATE")  # two agents claiming at once: the second sees the first
         purge(con, now)
@@ -222,8 +224,11 @@ def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_bran
             mine_paths = _from_project_top(mine_paths, proj["folder"])
         if unity and not cwd:  # the caller's worktree, never the MCP server's own folder
             raise HubError("cwd (the worktree you edit in) is required for a Unity project")
-        if task_id is not None and not con.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
-            raise HubError(f"task not found: {task_id}")
+        if task_id is not None:
+            trow = con.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not trow:
+                raise HubError(f"task not found: {task_id}")
+            task_title = trow["title"] or ""
         live = [s for s in _live(con, name, now) if s["session_id"] != session_id]
         for other in live:
             reason = _conflict(task_id, mine_paths, cwd, unity, other)
@@ -238,22 +243,42 @@ def claim(agent_name, project=None, task_id=None, paths=None, cwd=None, git_bran
                     c["paths"] = theirs
                 if reason == "same_worktree":
                     c["cwd"] = other.get("cwd")
-                return {"ok": False, "conflict": c}
-        notices = _unread(con, name, agent, _seen(con, name, agent))
-        seen = max([n["id"] for n in notices] + [_seen(con, name, agent)])
-        sid = session_id or new_session_id(agent)
-        con.execute(
-            "INSERT INTO agent_sessions(session_id, agent_name, project, cwd, git_branch, task_id, handoff_id, "
-            "locked_paths, status, seen_notice_id, started_at, last_heartbeat, expires_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?) "
-            "ON CONFLICT(session_id) DO UPDATE SET agent_name = excluded.agent_name, project = excluded.project, "
-            "cwd = excluded.cwd, git_branch = excluded.git_branch, task_id = excluded.task_id, "
-            "handoff_id = excluded.handoff_id, locked_paths = excluded.locked_paths, status = 'working', "
-            "seen_notice_id = excluded.seen_notice_id, last_heartbeat = excluded.last_heartbeat, "
-            "expires_at = excluded.expires_at",
-            (sid, agent, name, cwd or None, (git_branch or "").strip() or None, task_id,
-             int(handoff_id) if handoff_id else None, json.dumps(mine_paths, ensure_ascii=False), seen,
-             _iso(now), _iso(now), _iso(now + dt.timedelta(minutes=ttl))))
+                conflict_out = {"ok": False, "conflict": c}
+                break
+        if conflict_out is None:
+            notices = _unread(con, name, agent, _seen(con, name, agent))
+            seen = max([n["id"] for n in notices] + [_seen(con, name, agent)])
+            sid = session_id or new_session_id(agent)
+            con.execute(
+                "INSERT INTO agent_sessions(session_id, agent_name, project, cwd, git_branch, task_id, handoff_id, "
+                "locked_paths, status, seen_notice_id, started_at, last_heartbeat, expires_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET agent_name = excluded.agent_name, project = excluded.project, "
+                "cwd = excluded.cwd, git_branch = excluded.git_branch, task_id = excluded.task_id, "
+                "handoff_id = excluded.handoff_id, locked_paths = excluded.locked_paths, status = 'working', "
+                "seen_notice_id = excluded.seen_notice_id, last_heartbeat = excluded.last_heartbeat, "
+                "expires_at = excluded.expires_at",
+                (sid, agent, name, cwd or None, (git_branch or "").strip() or None, task_id,
+                 int(handoff_id) if handoff_id else None, json.dumps(mine_paths, ensure_ascii=False), seen,
+                 _iso(now), _iso(now), _iso(now + dt.timedelta(minutes=ttl))))
+    if conflict_out is not None:
+        if notify:
+            try:
+                local_api.notify_es(f"{name} でロックがぶつかって止まったよ", source_ai=agent, event="conflict")
+            except Exception:
+                pass
+        return conflict_out
+    if notify:
+        if task_title:
+            msg = f"{name}「{task_title[:40]}」の作業を始めたよ"
+        elif mine_paths and mine_paths != [WHOLE]:
+            msg = f"{name}（{mine_paths[0][:40]}）の作業を始めたよ"
+        else:
+            msg = f"{name} の作業を始めたよ"
+        try:
+            local_api.notify_es(msg, source_ai=agent, event="claim")
+        except Exception:
+            pass
     out = {"ok": True, "session": sid, "project": name, "ttl_min": ttl}
     if live:
         out["peers"] = [_peer(s) for s in live]
@@ -269,8 +294,10 @@ def _session(con, session_id):
     return dict(row)
 
 
-def heartbeat(session_id, status=None, ttl_min=DEFAULT_TTL_MIN):
+def heartbeat(session_id, status=None, ttl_min=DEFAULT_TTL_MIN, waiting=None, notify=True):
     """Keep a session alive; optionally mark it waiting_user (blocked on the human) or working again."""
+    if waiting is not None and status is None:
+        status = "waiting_user" if waiting else "working"
     if status is not None and status not in ("working", "waiting_user"):
         raise HubError("status must be working or waiting_user")
     now = _now()
@@ -284,7 +311,13 @@ def heartbeat(session_id, status=None, ttl_min=DEFAULT_TTL_MIN):
                           (status, _iso(now), _iso(now + dt.timedelta(minutes=ttl)), session_id))
         if not cur.rowcount:  # released meanwhile (from the screen): never bring it back
             raise HubError(f"session already released: {session_id}")
-    return {"ok": True, "session": session_id, "status": status or s["status"]}
+    new_status = status or s["status"]
+    if notify and new_status == "waiting_user" and s["status"] != "waiting_user":
+        try:
+            local_api.notify_es(f"{s['project']}: 確認待ちで止まってるよ", source_ai=s["agent_name"], event="waiting")
+        except Exception:
+            pass
+    return {"ok": True, "session": session_id, "status": new_status}
 
 
 def memo(project, from_agent, message, session_id=None, cwd=None):
@@ -351,7 +384,7 @@ def release(session_id, summary="", task_done=True, notify=True):
         local_api.poke()
     if notify:
         what = summary[:120] if summary else "作業を終えたよ"
-        out["notified"] = local_api.notify_es(f"{s['project']}: {what}", s["agent_name"]).get("delivered_live", False)
+        out["notified"] = local_api.notify_es(f"{s['project']}: {what}", s["agent_name"], event="done").get("delivered_live", False)
     return out
 
 

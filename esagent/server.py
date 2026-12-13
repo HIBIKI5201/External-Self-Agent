@@ -501,14 +501,91 @@ def _es_said(body):  # a line the cat or the chat window showed (#139)
     return {"recorded": mid is not None}
 
 
-def _es_notify(body):  # progress / completion notice from an external AI via MCP (#324)
+AI_NOTIFY_EVENTS = ("task_added", "claim", "conflict", "waiting", "error", "done", "info")
+AI_NOTIFY_PRIORITY_EVENTS = frozenset({"waiting", "error", "conflict"})
+AI_NOTIFY_DEFAULT_COOLDOWN = 5.0
+AI_NOTIFY_PRIORITY_DEDUPE_SEC = 1.0
+_ai_notify_lock = threading.Lock()
+_ai_notify_last_spoken = {}
+_ai_notify_last_priority = {}
+
+
+def _notify_now():
+    return time.time()
+
+
+def _reset_ai_notify_state():
+    with _ai_notify_lock:
+        _ai_notify_last_spoken.clear()
+        _ai_notify_last_priority.clear()
+
+
+def _ai_notify_cfg(cfg):
+    raw = (cfg or {}).get("ai_notify")
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        cooldown = float(raw.get("cooldown_sec", AI_NOTIFY_DEFAULT_COOLDOWN))
+    except (TypeError, ValueError):
+        cooldown = AI_NOTIFY_DEFAULT_COOLDOWN
+    cooldown = max(0.0, cooldown)
+    raw_events = raw.get("events") if isinstance(raw.get("events"), dict) else {}
+    ev_flags = {k: bool(raw_events.get(k, True)) for k in AI_NOTIFY_EVENTS}
+    return {
+        "enabled": raw.get("enabled", True) is not False,
+        "tts_enabled": raw.get("tts_enabled", True) is not False,
+        "cooldown_sec": cooldown,
+        "events": ev_flags,
+    }
+
+
+def _prune_notify_cache(cache, limit=200):
+    if len(cache) > limit:
+        oldest = sorted(cache.items(), key=lambda kv: kv[1])[:len(cache) - limit]
+        for k, _ in oldest:
+            cache.pop(k, None)
+
+
+def _es_notify(body):  # progress / completion notice from an external AI via MCP (#324, #361)
     msg = str(body.get("message") or "").strip()[:200]
     if not msg:
         raise ValueError("message is empty")
-    ev = events.push("ai_notify", text=msg, source_ai=str(body.get("source_ai") or "AI")[:30])
+    src = str(body.get("source_ai") or "AI").strip()[:30] or "AI"
+    ev_raw = str(body.get("event") or "info").strip().lower()[:30]
+    ev_type = ev_raw if ev_raw in AI_NOTIFY_EVENTS else "info"
+    speak_req = body.get("speak", True) is not False
+
+    ncfg = _ai_notify_cfg(CFG)
+    if not ncfg["enabled"] or not ncfg["events"].get(ev_type, True):
+        return {"ok": True, "suppressed": True, "reason": "disabled", "event": ev_type, "spoken": False}
+
+    now = _notify_now()
+    cooldown_hit = False
+    should_speak = False
+    with _ai_notify_lock:
+        if ev_type in AI_NOTIFY_PRIORITY_EVENTS:
+            dup_key = (src, ev_type, msg)
+            last_p = _ai_notify_last_priority.get(dup_key, -1e9)
+            if (now - last_p) < AI_NOTIFY_PRIORITY_DEDUPE_SEC:
+                return {"ok": True, "suppressed": True, "reason": "duplicate", "event": ev_type, "spoken": False}
+            _ai_notify_last_priority[dup_key] = now
+            _prune_notify_cache(_ai_notify_last_priority)
+            should_speak = speak_req and ncfg["tts_enabled"]
+        else:
+            if speak_req and ncfg["tts_enabled"]:
+                cd_key = (src, ev_type)
+                last = _ai_notify_last_spoken.get(cd_key, -1e9)
+                if ncfg["cooldown_sec"] > 0 and (now - last) < ncfg["cooldown_sec"]:
+                    cooldown_hit = True
+                else:
+                    _ai_notify_last_spoken[cd_key] = now
+                    _prune_notify_cache(_ai_notify_last_spoken)
+                    should_speak = True
+
+    ev = events.push("ai_notify", text=msg, source_ai=src, event=ev_type)
     utterances.record(msg, source="system", kind="notice", key=ev["key"])
-    voice.say(CFG, msg, key=ev["key"], wake=False)
-    return {"ok": True, "key": ev["key"]}
+    spoken = bool(voice.say(CFG, msg, key=ev["key"], wake=False)) if should_speak else False
+    return {"ok": True, "key": ev["key"], "event": ev_type, "spoken": spoken, "cooldown": cooldown_hit}
 
 
 def _voice_stop(body):

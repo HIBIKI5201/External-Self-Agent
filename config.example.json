@@ -31,6 +31,20 @@
   ],
   "linked_todos": [],
   "agent_hub_setup": true,
+  "ai_notify": {
+    "enabled": true,
+    "tts_enabled": true,
+    "cooldown_sec": 5,
+    "events": {
+      "task_added": true,
+      "claim": true,
+      "conflict": true,
+      "waiting": true,
+      "error": true,
+      "done": true,
+      "info": true
+    }
+  },
   "default_folder": "C:\\ESAgent\\workspace",
   "edge_path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
   "bgm": [
