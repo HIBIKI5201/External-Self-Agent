@@ -34,6 +34,8 @@ MCP（任意）: python "{mcp}" --mode worker → ツール hub_sync
 - 共通インターフェースの変更など影響の広い修正だけ memo する（200字以内）。
 - 30 分を超える作業は heartbeat --session <id>、人の返事待ちは --waiting を付ける。
 - 完了したら 1 回だけ done --session <id> --summary "<何をしたか>"（タスク更新・ロック解放・Es への通知）。
+- 共有資源を使うコマンドは `es-lock <資源名> -- <コマンド>` で実行（自動待機・解放）。対象: unity-editor, port:3000
+  （--project 自動推定・待機既定 180 秒・TTL 既定 5 分。緊急解放: unlock --resource <資源名> --force）
 - 詳しい手順: .es-agent/skills/esagent-workflow/SKILL.md
 """
 
@@ -66,6 +68,10 @@ description: EsAgent のタスク・引き継ぎ・並列作業ロックの詳�
 
 ## 他のエージェントへの連絡
 - `memo --project "{name}" --agent <名前> "<200字以内>"`。共通インターフェース・データ形式の変更、作業を止めている原因など、他者が知らないと壊れることだけ。
+
+## 共有リソースの排他ロック（es-lock）
+- Unity Editor（`unity-editor`）や開発サーバー（`port:3000`）など同時に 1 つしか使えない資源は、`es-lock <資源名> -- <コマンド>`（または `python "{cli}" run <資源名> -- <コマンド>`）で実行すると、FIFO 順番待ち後に取得し終了時に自動解放する。
+- 異常終了等でロックが残ったときは `python "{cli}" unlock --resource <資源名> --force` で強制解放できる。
 """
 
 

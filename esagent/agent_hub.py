@@ -19,6 +19,7 @@ import os
 import posixpath
 import re
 import secrets
+import time
 
 import db
 import local_api
@@ -441,3 +442,343 @@ def snapshot(notice_limit=10):
         s["locked_paths"] = json.loads(s.get("locked_paths") or "[]")
         s.pop("seen_notice_id", None)
     return {"agents": sessions, "notices": notices, "now": _iso(now)}
+
+
+# ---- generic exclusive resource locks (FIFO queue, #364) -----------------------------------
+
+RESOURCE_SCOPES = ("project", "global")
+RESOURCE_DEFAULT_TTL_MIN = 5
+RESOURCE_DEFAULT_WAIT_SEC = 180
+RESOURCE_POLL_SEC = 0.5
+
+
+def _norm_resource_key(key):
+    raw = re.sub(r"\s+", "-", str(key or "").strip().lower())
+    raw = raw[:80]
+    if not raw:
+        raise HubError("resource is required")
+    return raw
+
+
+def _norm_scope(scope):
+    sc = str(scope or "project").strip().lower()
+    if sc not in RESOURCE_SCOPES:
+        raise HubError(f"scope must be project or global (got: {scope})")
+    return sc
+
+
+def _resolve_resource_project(con, scope, project=None, cwd=None):
+    if scope == "global":
+        return ""
+    if project:
+        p = db.find_project(con, project)
+        return p["name"] if p else str(project).strip()[:80]
+    if cwd:
+        here = os.path.normcase(os.path.abspath(cwd))
+        best = None
+        for p in con.execute("SELECT * FROM projects WHERE folder IS NOT NULL AND folder != ''"):
+            folder = os.path.normcase(os.path.abspath(p["folder"]))
+            if (here == folder or here.startswith(folder.rstrip("\\/") + os.sep)) and \
+                    (best is None or len(folder) > len(os.path.normcase(best["folder"]))):
+                best = p
+        if best:
+            return best["name"]
+        base = os.path.basename(worktree_root(cwd).rstrip("\\/"))
+        if base:
+            return base.casefold()[:80]
+    return "default"
+
+
+def new_owner_id(agent="agent"):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(agent or "agent").lower()).strip("-")[:20] or "agent"
+    return f"{slug}-{os.getpid()}-{secrets.token_hex(3)}"
+
+
+def purge_resources(con, now=None):
+    now_iso = _iso(now or _now())
+    con.execute("DELETE FROM resource_locks WHERE expires_at < ?", (now_iso,))
+
+
+def _remaining_sec(expires_at, now):
+    try:
+        rem = (dt.datetime.fromisoformat(expires_at) - now).total_seconds()
+        return max(0, int(round(rem)))
+    except ValueError:
+        return 0
+
+
+def _resource_conflict(res, sc, proj, holder, waiting, now):
+    top = holder or (waiting[0] if waiting else None)
+    return {
+        "resource": res,
+        "scope": sc,
+        "project": proj,
+        "holder": top["agent_name"] if top else "",
+        "owner": top["owner_id"] if top else "",
+        "remaining_sec": _remaining_sec(top["expires_at"], now) if top else 0,
+        "waiting_count": len(waiting),
+        "note": (top.get("note") or "") if top else "",
+    }
+
+
+def _try_acquire_step(res, sc, proj, owner, agent, ttl, note, now, waiting_id):
+    """Single atomic check/promote/enqueue step inside BEGIN IMMEDIATE."""
+    held_exp = _iso(now + dt.timedelta(minutes=ttl))
+    wait_exp = _iso(now + dt.timedelta(minutes=min(ttl, 1)))
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        purge_resources(con, now)
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM resource_locks WHERE scope = ? AND project = ? AND resource_key = ? ORDER BY id ASC",
+            (sc, proj, res),
+        )]
+        held = next((r for r in rows if r["status"] == "held"), None)
+        waiting = [r for r in rows if r["status"] == "waiting"]
+
+        if held and held["owner_id"] == owner:
+            con.execute("UPDATE resource_locks SET expires_at = ?, note = COALESCE(NULLIF(?, ''), note) WHERE id = ?",
+                        (held_exp, note, held["id"]))
+            if waiting_id is not None and waiting_id != held["id"]:
+                con.execute("DELETE FROM resource_locks WHERE id = ? AND status = 'waiting'", (waiting_id,))
+            return "acquired", held["id"], None
+
+        can_take = (held is None) and (not waiting or waiting[0]["owner_id"] == owner)
+        if can_take:
+            if waiting and waiting[0]["owner_id"] == owner:
+                rid = waiting[0]["id"]
+                con.execute("UPDATE resource_locks SET status = 'held', expires_at = ?, note = ? WHERE id = ?",
+                            (held_exp, note, rid))
+            else:
+                if waiting_id is not None:
+                    con.execute("DELETE FROM resource_locks WHERE id = ? AND status = 'waiting'", (waiting_id,))
+                cur = con.execute(
+                    "INSERT INTO resource_locks(resource_key, scope, project, owner_id, agent_name, status, note, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, 'held', ?, ?, ?)",
+                    (res, sc, proj, owner, agent, note, _iso(now), held_exp),
+                )
+                rid = cur.lastrowid
+            return "acquired", rid, None
+
+        if waiting_id is not None:
+            mine = next((r for r in waiting if r["id"] == waiting_id), None)
+            if mine is not None:
+                con.execute("UPDATE resource_locks SET expires_at = ? WHERE id = ?", (wait_exp, waiting_id))
+            else:
+                cur = con.execute(
+                    "INSERT INTO resource_locks(resource_key, scope, project, owner_id, agent_name, status, note, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, 'waiting', ?, ?, ?)",
+                    (res, sc, proj, owner, agent, note, _iso(now), wait_exp),
+                )
+                waiting_id = cur.lastrowid
+        else:
+            existing = next((r for r in waiting if r["owner_id"] == owner), None)
+            if existing is not None:
+                waiting_id = existing["id"]
+                con.execute("UPDATE resource_locks SET expires_at = ? WHERE id = ?", (wait_exp, waiting_id))
+            else:
+                cur = con.execute(
+                    "INSERT INTO resource_locks(resource_key, scope, project, owner_id, agent_name, status, note, created_at, expires_at) "
+                    "VALUES(?, ?, ?, ?, ?, 'waiting', ?, ?, ?)",
+                    (res, sc, proj, owner, agent, note, _iso(now), wait_exp),
+                )
+                waiting_id = cur.lastrowid
+
+        conflict = _resource_conflict(res, sc, proj, held, waiting, now)
+        return "waiting", waiting_id, conflict
+
+
+def acquire_resource(resource_key, agent_name, scope="project", project="", owner_id=None,
+                     ttl_min=RESOURCE_DEFAULT_TTL_MIN, wait_sec=0, note="", cwd=None,
+                     poll_sec=RESOURCE_POLL_SEC, notify=True):
+    """Acquire an exclusive resource lock, optionally polling in FIFO order up to wait_sec."""
+    res = _norm_resource_key(resource_key)
+    sc = _norm_scope(scope)
+    agent = str(agent_name or "").strip()[:40]
+    if not agent:
+        raise HubError("agent is required")
+    owner = str(owner_id or "").strip()[:80] or new_owner_id(agent)
+    ttl = max(1, min(MAX_TTL_MIN, int(ttl_min or RESOURCE_DEFAULT_TTL_MIN)))
+    wait_limit = max(0.0, float(wait_sec or 0))
+    poll = max(0.02, float(poll_sec or RESOURCE_POLL_SEC))
+    note_text = re.sub(r"\s+", " ", str(note or "")).strip()[:200]
+
+    with db.connect() as con:
+        proj = _resolve_resource_project(con, sc, project=project, cwd=cwd)
+
+    start_mono = time.monotonic()
+    now = _now()
+    if wait_limit <= 0:
+        with db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            purge_resources(con, now)
+            rows = [dict(r) for r in con.execute(
+                "SELECT * FROM resource_locks WHERE scope = ? AND project = ? AND resource_key = ? ORDER BY id ASC",
+                (sc, proj, res),
+            )]
+            held = next((r for r in rows if r["status"] == "held"), None)
+            waiting = [r for r in rows if r["status"] == "waiting"]
+            held_exp = _iso(now + dt.timedelta(minutes=ttl))
+            if held and held["owner_id"] == owner:
+                con.execute("UPDATE resource_locks SET expires_at = ?, note = COALESCE(NULLIF(?, ''), note) WHERE id = ?",
+                            (held_exp, note_text, held["id"]))
+                rid = held["id"]
+                conflict = None
+            elif held is None and (not waiting or waiting[0]["owner_id"] == owner):
+                if waiting and waiting[0]["owner_id"] == owner:
+                    rid = waiting[0]["id"]
+                    con.execute("UPDATE resource_locks SET status = 'held', expires_at = ?, note = ? WHERE id = ?",
+                                (held_exp, note_text, rid))
+                else:
+                    cur = con.execute(
+                        "INSERT INTO resource_locks(resource_key, scope, project, owner_id, agent_name, status, note, created_at, expires_at) "
+                        "VALUES(?, ?, ?, ?, ?, 'held', ?, ?, ?)",
+                        (res, sc, proj, owner, agent, note_text, _iso(now), held_exp),
+                    )
+                    rid = cur.lastrowid
+                conflict = None
+            else:
+                rid = None
+                conflict = _resource_conflict(res, sc, proj, held, waiting, now)
+        if conflict is not None:
+            return {"ok": False, "conflict": conflict}
+        return {"ok": True, "resource": res, "scope": sc, "project": proj, "owner": owner,
+                "agent": agent, "id": rid, "expires_at": held_exp, "waited_sec": 0.0}
+
+    waiting_id = None
+    acquired = False
+    last_conflict = None
+    try:
+        while True:
+            now = _now()
+            state, row_id, conflict = _try_acquire_step(res, sc, proj, owner, agent, ttl, note_text, now, waiting_id)
+            if state == "acquired":
+                acquired = True
+                held_exp = _iso(now + dt.timedelta(minutes=ttl))
+                waited = round(time.monotonic() - start_mono, 2)
+                return {"ok": True, "resource": res, "scope": sc, "project": proj, "owner": owner,
+                        "agent": agent, "id": row_id, "expires_at": held_exp, "waited_sec": waited}
+            waiting_id = row_id
+            last_conflict = conflict
+            elapsed = time.monotonic() - start_mono
+            if elapsed >= wait_limit:
+                break
+            time.sleep(min(poll, max(0.01, wait_limit - elapsed)))
+    finally:
+        if not acquired and waiting_id is not None:
+            try:
+                with db.connect() as con:
+                    con.execute("DELETE FROM resource_locks WHERE id = ? AND status = 'waiting'", (waiting_id,))
+            except Exception:
+                pass
+
+    if notify:
+        try:
+            local_api.notify_es(f"リソース「{res}」の順番待ちがタイムアウトしたよ", source_ai=agent, event="waiting")
+        except Exception:
+            pass
+    return {"ok": False, "timeout": True, "conflict": last_conflict or {"resource": res, "scope": sc, "project": proj}}
+
+
+def extend_resource(resource_key, owner_id, scope="project", project="", ttl_min=RESOURCE_DEFAULT_TTL_MIN, cwd=None):
+    """Extend an active held resource lock for `owner_id`."""
+    res = _norm_resource_key(resource_key)
+    sc = _norm_scope(scope)
+    owner = str(owner_id or "").strip()[:80]
+    if not owner:
+        return False
+    ttl = max(1, min(MAX_TTL_MIN, int(ttl_min or RESOURCE_DEFAULT_TTL_MIN)))
+    now = _now()
+    with db.connect() as con:
+        proj = _resolve_resource_project(con, sc, project=project, cwd=cwd)
+        cur = con.execute(
+            "UPDATE resource_locks SET expires_at = ? "
+            "WHERE scope = ? AND project = ? AND resource_key = ? AND owner_id = ? AND status = 'held'",
+            (_iso(now + dt.timedelta(minutes=ttl)), sc, proj, res, owner),
+        )
+        return cur.rowcount > 0
+
+
+def release_resource(resource_key, owner_id=None, scope="project", project="", force=False, cwd=None):
+    """Release a held or waiting lock for `owner_id`, or all locks on that resource when force=True."""
+    res = _norm_resource_key(resource_key)
+    sc = _norm_scope(scope)
+    owner = str(owner_id or "").strip()[:80]
+    if not force and not owner:
+        raise HubError("owner is required unless --force is set")
+    now = _now()
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        purge_resources(con, now)
+        proj = _resolve_resource_project(con, sc, project=project, cwd=cwd)
+        if force:
+            cur = con.execute(
+                "DELETE FROM resource_locks WHERE scope = ? AND project = ? AND resource_key = ?",
+                (sc, proj, res),
+            )
+        else:
+            cur = con.execute(
+                "DELETE FROM resource_locks WHERE scope = ? AND project = ? AND resource_key = ? AND owner_id = ?",
+                (sc, proj, res, owner),
+            )
+    return {"ok": True, "resource": res, "scope": sc, "project": proj, "released": cur.rowcount, "force": bool(force)}
+
+
+def release_owner_resources(owner_id):
+    """Release every held or waiting resource lock owned by `owner_id` (used by hook --phase stop)."""
+    owner = str(owner_id or "").strip()[:80]
+    if not owner:
+        return {"ok": True, "owner": "", "released": 0}
+    now = _now()
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        purge_resources(con, now)
+        cur = con.execute("DELETE FROM resource_locks WHERE owner_id = ?", (owner,))
+    return {"ok": True, "owner": owner, "released": cur.rowcount}
+
+
+def list_resources(project=None, cwd=None):
+    """Return all live held/waiting resource locks grouped by (scope, project, resource_key)."""
+    now = _now()
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        purge_resources(con, now)
+        if project:
+            proj = _resolve_resource_project(con, "project", project=project, cwd=cwd)
+            rows = [dict(r) for r in con.execute(
+                "SELECT * FROM resource_locks WHERE project = ? OR scope = 'global' ORDER BY id ASC", (proj,))]
+        else:
+            rows = [dict(r) for r in con.execute("SELECT * FROM resource_locks ORDER BY id ASC")]
+
+    grouped = {}
+    for r in rows:
+        r["remaining_sec"] = _remaining_sec(r["expires_at"], now)
+        key = (r["scope"], r["project"], r["resource_key"])
+        entry = grouped.setdefault(key, {
+            "resource": r["resource_key"],
+            "scope": r["scope"],
+            "project": r["project"],
+            "holder": None,
+            "waiting": [],
+            "waiting_count": 0,
+        })
+        if r["status"] == "held" and entry["holder"] is None:
+            entry["holder"] = {
+                "owner": r["owner_id"],
+                "agent": r["agent_name"],
+                "note": r["note"],
+                "created_at": r["created_at"],
+                "expires_at": r["expires_at"],
+                "remaining_sec": r["remaining_sec"],
+            }
+        else:
+            entry["waiting"].append({
+                "id": r["id"],
+                "owner": r["owner_id"],
+                "agent": r["agent_name"],
+                "note": r["note"],
+                "created_at": r["created_at"],
+                "expires_at": r["expires_at"],
+                "remaining_sec": r["remaining_sec"],
+            })
+            entry["waiting_count"] += 1
+    return {"ok": True, "resources": list(grouped.values()), "locks": rows, "now": _iso(now)}

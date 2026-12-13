@@ -45,6 +45,23 @@
       "info": true
     }
   },
+  "resource_hooks": [
+    {
+      "tool": "mcp__unity__*",
+      "resource": "unity-editor",
+      "scope": "project",
+      "ttl_min": 5,
+      "wait_sec": 180
+    },
+    {
+      "tool": "*",
+      "command_contains": "npm run dev",
+      "resource": "port:3000",
+      "scope": "global",
+      "ttl_min": 5,
+      "wait_sec": 180
+    }
+  ],
   "default_folder": "C:\\ESAgent\\workspace",
   "edge_path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
   "bgm": [
