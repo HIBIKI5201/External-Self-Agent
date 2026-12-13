@@ -522,3 +522,176 @@ def test_cli_branch_reads_the_given_folder_even_when_git_dir_points_elsewhere():
         env = {"GIT_DIR": os.path.join(hook_repo, ".git"), "GIT_WORK_TREE": hook_repo}
         with patch.dict(os.environ, env):
             assert agent_cli._branch(work) == "feature/hub"
+
+
+def test_hub_auto_notify_claim_conflict_waiting_and_release():
+    with Sandbox(copy_real=False):
+        _projects()
+        task = db.add_task("自動発話タスク", project="SymphonyKillChord")
+        sent = []
+        with patch.object(local_api, "post", side_effect=lambda path, payload: sent.append((path, payload)) or True):
+            s1 = agent_hub.claim("claude", "SymphonyKillChord", task_id=task["id"], paths=["Assets/Audio/"], cwd="C:/wt/a")
+            assert s1["ok"]
+            assert sent[-1] == ("/api/es/notify", {
+                "message": "[claude] SymphonyKillChord「自動発話タスク」の作業を始めたよ",
+                "source_ai": "claude",
+                "event": "claim",
+                "speak": True,
+            })
+
+            s2 = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/UI/"], cwd="C:/wt/b")
+            assert s2["ok"]
+            assert sent[-1][1]["event"] == "claim" and "assets/ui" in sent[-1][1]["message"]
+
+            c = agent_hub.claim("gemini", "SymphonyKillChord", task_id=task["id"], paths=["Docs/"], cwd="C:/wt/c")
+            assert not c["ok"] and c["conflict"]["reason"] == "task"
+            assert sent[-1] == ("/api/es/notify", {
+                "message": "[gemini] SymphonyKillChord でロックがぶつかって止まったよ",
+                "source_ai": "gemini",
+                "event": "conflict",
+                "speak": True,
+            })
+
+            # waiting_user notifies once on transition; subsequent waiting heartbeats do not duplicate
+            hb1 = agent_hub.heartbeat(s1["session"], status="waiting_user")
+            assert hb1["status"] == "waiting_user"
+            assert sent[-1][1]["event"] == "waiting" and sent[-1][1]["source_ai"] == "claude"
+            before_repeat = len(sent)
+            hb2 = agent_hub.heartbeat(s1["session"], waiting=True)
+            assert hb2["status"] == "waiting_user"
+            assert len(sent) == before_repeat
+
+            # Returning to working then waiting again triggers waiting again
+            agent_hub.heartbeat(s1["session"], waiting=False)
+            assert len(sent) == before_repeat
+            agent_hub.heartbeat(s1["session"], waiting=True)
+            assert len(sent) == before_repeat + 1 and sent[-1][1]["event"] == "waiting"
+
+            # notify=False suppresses claim and heartbeat notifications
+            s3 = agent_hub.claim("agy", "SymphonyKillChord", paths=["Docs/"], cwd="C:/wt/d", notify=False)
+            assert s3["ok"] and len(sent) == before_repeat + 1
+            agent_hub.heartbeat(s3["session"], status="waiting_user", notify=False)
+            assert len(sent) == before_repeat + 1
+
+            rel = agent_hub.release(s1["session"], "完了したよ")
+            assert rel["ok"] and rel["notified"]
+            assert sent[-1][0] == "/api/es/notify" and sent[-1][1]["event"] == "done"
+
+
+def test_server_es_notify_events_cooldown_priority_and_config():
+    import events
+    import server
+    import voice
+
+    with Sandbox(copy_real=False) as sb:
+        server._reset_ai_notify_state()
+        now_box = [1000.0]
+        spoken_calls = []
+
+        def fake_say(cfg, text, key=None, force=False, wake=True):
+            spoken_calls.append((text, key, wake))
+            return True
+
+        # Default behavior even when config lacks ai_notify
+        cfg_no_section = {k: v for k, v in sb.cfg.items() if k != "ai_notify"}
+        with patch.object(server, "CFG", cfg_no_section), \
+                patch.object(server, "_notify_now", side_effect=lambda: now_box[0]), \
+                patch.object(voice, "say", side_effect=fake_say):
+            last_id = events.last_id()
+            r1 = server._es_notify({"message": "[codex] タスク1", "source_ai": "codex", "event": "task_added"})
+            assert r1["ok"] and r1["spoken"] is True and r1["cooldown"] is False and r1["event"] == "task_added"
+            assert len(spoken_calls) == 1 and spoken_calls[0][2] is False
+
+            # Within 5s cooldown for same (source_ai, event): TTS skipped, bubble event still pushed
+            now_box[0] = 1002.0
+            r2 = server._es_notify({"message": "[codex] タスク2", "source_ai": "codex", "event": "task_added"})
+            assert r2["ok"] and r2["spoken"] is False and r2["cooldown"] is True
+            assert len(spoken_calls) == 1
+            evs = events.since(last_id)
+            assert [e["text"] for e in evs] == ["[codex] タスク1", "[codex] タスク2"]
+
+            # Different event or different source_ai is not blocked by codex/task_added cooldown
+            r3 = server._es_notify({"message": "[claude] タスク1", "source_ai": "claude", "event": "task_added"})
+            assert r3["spoken"] is True and r3["cooldown"] is False
+            r4 = server._es_notify({"message": "[codex] 着手", "source_ai": "codex", "event": "claim"})
+            assert r4["spoken"] is True and r4["cooldown"] is False
+
+            # After cooldown_sec (5s) elapses, same (codex, task_added) speaks again
+            now_box[0] = 1006.0
+            r5 = server._es_notify({"message": "[codex] タスク3", "source_ai": "codex", "event": "task_added"})
+            assert r5["spoken"] is True and r5["cooldown"] is False
+
+            # Priority events bypass cooldown, but suppress identical message within 1s
+            p1 = server._es_notify({"message": "[claude] 確認待ち", "source_ai": "claude", "event": "waiting"})
+            assert p1["spoken"] is True and p1["cooldown"] is False
+            now_box[0] = 1006.5
+            p_dup = server._es_notify({"message": "[claude] 確認待ち", "source_ai": "claude", "event": "waiting"})
+            assert p_dup.get("suppressed") is True and p_dup.get("reason") == "duplicate" and p_dup["spoken"] is False
+            p_other = server._es_notify({"message": "[claude] エラー停止", "source_ai": "claude", "event": "error"})
+            assert p_other["spoken"] is True
+            now_box[0] = 1007.2
+            p_after = server._es_notify({"message": "[claude] 確認待ち", "source_ai": "claude", "event": "waiting"})
+            assert p_after["spoken"] is True
+
+            # speak=False pushes bubble without calling voice.say
+            before_say = len(spoken_calls)
+            ns = server._es_notify({"message": "[gemini] 静かな通知", "source_ai": "gemini", "event": "info", "speak": False})
+            assert ns["ok"] and ns["spoken"] is False and len(spoken_calls) == before_say
+
+        # tts_enabled=False mutes TTS but keeps bubbles/logs
+        cfg_mute = {**sb.cfg, "ai_notify": {"enabled": True, "tts_enabled": False, "cooldown_sec": 5, "events": {}}}
+        with patch.object(server, "CFG", cfg_mute), patch.object(voice, "say", side_effect=fake_say):
+            before_say = len(spoken_calls)
+            before_ev = events.last_id()
+            rm = server._es_notify({"message": "[claude] ミュート中", "source_ai": "claude", "event": "waiting"})
+            assert rm["ok"] and rm["spoken"] is False and len(spoken_calls) == before_say
+            assert len(events.since(before_ev)) == 1
+
+        # events.<type>=False or enabled=False suppresses completely
+        cfg_ev_off = {**sb.cfg, "ai_notify": {"enabled": True, "tts_enabled": True, "events": {"claim": False}}}
+        with patch.object(server, "CFG", cfg_ev_off), patch.object(voice, "say", side_effect=fake_say):
+            before_ev = events.last_id()
+            re_off = server._es_notify({"message": "[claude] 無効イベント", "source_ai": "claude", "event": "claim"})
+            assert re_off["suppressed"] is True and re_off["reason"] == "disabled" and events.since(before_ev) == []
+
+        cfg_all_off = {**sb.cfg, "ai_notify": {"enabled": False}}
+        with patch.object(server, "CFG", cfg_all_off), patch.object(voice, "say", side_effect=fake_say):
+            before_ev = events.last_id()
+            ra_off = server._es_notify({"message": "[claude] 全体無効", "source_ai": "claude", "event": "error"})
+            assert ra_off["suppressed"] is True and ra_off["reason"] == "disabled" and events.since(before_ev) == []
+
+
+def test_cli_notify_subcommand_and_example_config():
+    example = json.load(open(os.path.join(ROOT, "config.example.json"), encoding="utf-8"))
+    assert example["ai_notify"]["enabled"] is True and example["ai_notify"]["tts_enabled"] is True
+    assert example["ai_notify"]["cooldown_sec"] == 5
+    assert set(example["ai_notify"]["events"]) == {"task_added", "claim", "conflict", "waiting", "error", "done", "info"}
+
+    with Sandbox(copy_real=False):
+        sent = []
+        with patch.object(local_api, "post", side_effect=lambda path, payload: sent.append((path, payload)) or True):
+            code, r1 = _cli(["notify", "--agent", "claude", "--event", "waiting"])
+            assert code == 0 and r1["ok"] and r1["delivered_live"] is True
+            assert sent[-1] == ("/api/es/notify", {
+                "message": "[claude] 確認待ちで止まってるよ",
+                "source_ai": "claude",
+                "event": "waiting",
+                "speak": True,
+            })
+
+            code, r2 = _cli(["notify", "--agent", "codex", "--event", "error", "--message", "テスト失敗"])
+            assert code == 0 and r2["ok"] and sent[-1][1]["message"] == "[codex] テスト失敗"
+
+            code, r3 = _cli(["notify", "--agent", "gemini", "--event", "info", "--no-speak", "--message", "調査完了"])
+            assert code == 0 and r3["ok"] and sent[-1][1]["speak"] is False
+
+        # When server is offline, logs to utterances and still exits with code 0
+        with patch.object(local_api, "post", return_value=False):
+            code, r4 = _cli(["notify", "--agent", "claude", "--event", "done"])
+            assert code == 0 and r4["ok"] and r4["delivered_live"] is False
+        es_lines = [m["content"] for m in db.recent_messages(10) if m["role"] == "es"]
+        assert "[claude] 作業が終わったよ" in es_lines
+
+        r_help = subprocess.run([sys.executable, os.path.join(ROOT, "esagent", "agent_cli.py"), "notify", "--help"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=60)
+        assert r_help.returncode == 0 and "--event" in r_help.stdout and "--no-speak" in r_help.stdout

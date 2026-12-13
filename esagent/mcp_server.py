@@ -44,6 +44,7 @@ TOOLS = [
             "project": {"type": "string", "description": "既存のプロジェクト名。見つからなければエラーになる（候補が返る）"},
             "due": {"type": "string", "description": "YYYY-MM-DD"},
             "notes": {"type": "string"},
+            "source_ai": {"type": "string", "description": "呼び出し元 AI 名（任意）"},
         }, "required": ["title"]},
     },
     {
@@ -107,6 +108,8 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "message": {"type": "string", "description": "ユーザーへ知らせる短いメッセージ（200字以内）"},
             "source_ai": {"type": "string", "description": "呼び出し元 AI 名（例: claude, codex, antigravity, gemini）"},
+            "event": {"type": "string", "enum": ["task_added", "claim", "conflict", "waiting", "error", "done", "info"], "description": "イベント種別（既定 info）"},
+            "speak": {"type": "boolean", "description": "TTS 読み上げを行うか（既定 true）"},
         }, "required": ["message"]},
     },
     {
@@ -186,13 +189,15 @@ def _hub(args):
         return agent_hub.claim(args.get("agent"), project=args.get("project"), task_id=args.get("task_id"),
                                paths=args.get("paths"), cwd=args.get("cwd"), git_branch=args.get("git_branch"),
                                ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN,
-                               session_id=args.get("session"), handoff_id=args.get("handoff_id"))
+                               session_id=args.get("session"), handoff_id=args.get("handoff_id"),
+                               notify=args.get("notify", True) is not False)
     if action == "memo":
         return agent_hub.memo(args.get("project"), args.get("agent"), args.get("message"),
                               session_id=args.get("session"), cwd=args.get("cwd"))
     if action == "heartbeat":
         return agent_hub.heartbeat(args["session"], status=args.get("status"),
-                                   ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN)
+                                   ttl_min=args.get("ttl_min") or agent_hub.DEFAULT_TTL_MIN,
+                                   notify=args.get("notify", True) is not False)
     if action == "peers":
         return agent_hub.peers(args.get("project"), cwd=args.get("cwd"), agent=args.get("agent"))
     if action == "release":
@@ -223,8 +228,19 @@ def call_tool(name, args):
                 if not db.find_project(con, args["project"]):
                     names = "、".join(p["name"] for p in db.list_projects())
                     return {"error": f"project not found: {args['project']} (projects: {names})"}  # #197
-        return db.add_task(args["title"], project=args.get("project"), due=args.get("due"),
+        task = db.add_task(args["title"], project=args.get("project"), due=args.get("due"),
                            notes=args.get("notes", ""))
+        try:
+            title = str(task.get("title") or args["title"]).strip()[:120]
+            local_api.notify_es(
+                f"タスク「{title}」を登録したよ",
+                source_ai=args.get("source_ai") or "MCP",
+                send=lambda path, payload: _post_local(path, payload),
+                event="task_added",
+            )
+        except Exception:
+            pass
+        return task
     if name == "update_task":
         return db.update_task(args["task_id"], title=args.get("title"), status=args.get("status"),
                               due=args.get("due"), notes_append=args.get("notes_append")) \
@@ -265,7 +281,9 @@ def call_tool(name, args):
         return [dict(r) for r in rows]
     if name == "notify_es":
         return local_api.notify_es(args.get("message"), args.get("source_ai") or "AI",
-                                   send=lambda path, payload: _post_local(path, payload))
+                                   send=lambda path, payload: _post_local(path, payload),
+                                   event=args.get("event") or "info",
+                                   speak=args.get("speak", True) is not False)
     if name == "hub_sync":
         try:
             return _hub(args)

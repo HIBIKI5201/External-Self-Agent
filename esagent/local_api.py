@@ -31,15 +31,17 @@ def poke():
     return post("/api/poke", {})
 
 
-def notify_es(message, source_ai="AI", send=None):
+def notify_es(message, source_ai="AI", send=None, event="info", speak=True):
     """Show a line from an external AI on the cat's bubble and in Es's log. When the server is down
     only the log gets it. `send` replaces post (the MCP server's tests patch their own name)."""
     msg = str(message or "").strip()[:200]
     if not msg:
         return {"error": "message is required"}
     src = str(source_ai or "AI").strip()[:30] or "AI"
+    ev = str(event or "info").strip().lower()[:30] or "info"
     line = f"[{src}] {msg}"
-    delivered = (send or post)("/api/es/notify", {"message": line, "source_ai": src})
+    payload = {"message": line, "source_ai": src, "event": ev, "speak": bool(speak)}
+    delivered = (send or post)("/api/es/notify", payload)
     if not delivered:
         utterances.record(line, source="system", kind="notice")
-    return {"ok": True, "delivered_live": delivered, "message": line}
+    return {"ok": True, "delivered_live": delivered, "message": line, "event": ev, "speak": bool(speak)}

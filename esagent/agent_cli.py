@@ -6,6 +6,7 @@
     python C:\\ESAgent\\esagent\\agent_cli.py heartbeat --session <id> [--waiting]
     python C:\\ESAgent\\esagent\\agent_cli.py done --session <id> --summary "同期修正完了・テスト通過"
     python C:\\ESAgent\\esagent\\agent_cli.py setup [--project SymphonyKillChord]
+    python C:\\ESAgent\\esagent\\agent_cli.py notify --agent claude --event waiting
 
 --project may be left out when the working directory is inside a registered project's folder.
 Prints one line of compact JSON. Exit code: 0 done, 3 refused by a conflict, 1 error.
@@ -20,8 +21,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import agent_hub  # noqa: E402
 import db  # noqa: E402
+import local_api  # noqa: E402
 
 CONFLICT = 3
+
+NOTIFY_TEMPLATES = {
+    "task_added": "タスクを登録したよ",
+    "claim": "作業を始めたよ",
+    "conflict": "ロックがぶつかって止まったよ",
+    "waiting": "確認待ちで止まってるよ",
+    "error": "エラーで止まっちゃったよ",
+    "done": "作業が終わったよ",
+    "info": "お知らせがあるよ",
+}
 
 
 # Set by a Git hook or a parent Git process, these would make `git -C cwd` answer for another repository.
@@ -40,7 +52,7 @@ def _branch(cwd):
 
 
 def _parser():
-    ap = argparse.ArgumentParser(prog="agent_cli", description="EsAgent の並列エージェント管制（claim / peers / memo / done）")
+    ap = argparse.ArgumentParser(prog="agent_cli", description="EsAgent の並列エージェント管制（claim / peers / memo / done / notify）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("claim", help="編集の前に着手を宣言してロックを取る")
     c.add_argument("--agent", required=True)
@@ -72,11 +84,23 @@ def _parser():
     d.add_argument("--no-notify", action="store_true", help="黒猫 Es に知らせない")
     s = sub.add_parser("setup", help="プロジェクトに .es-agent/ を作る")
     s.add_argument("--project")
+    n = sub.add_parser("notify", help="黒猫 Es の吹き出し・TTS に通知を送る（トークン消費ゼロ）")
+    n.add_argument("--agent", default="AI", help="通知元のエージェント名")
+    n.add_argument("--event", choices=list(NOTIFY_TEMPLATES.keys()), default="info", help="イベント種別")
+    n.add_argument("--message", default="", help="通知メッセージ（省略時は --event の定型文を使用）")
+    n.add_argument("--no-speak", action="store_true", help="TTS 読み上げをせず吹き出し・ログのみ通知")
     return ap
 
 
 def run(argv):
     a = _parser().parse_args(argv)
+    if a.cmd == "notify":
+        msg = (a.message or "").strip() or NOTIFY_TEMPLATES.get(a.event, NOTIFY_TEMPLATES["info"])
+        try:
+            db.init()
+            return local_api.notify_es(msg, source_ai=a.agent or "AI", event=a.event, speak=not a.no_speak)
+        except Exception as e:
+            return {"ok": False, "delivered_live": False, "warning": str(e)}
     db.init()  # after parsing: --help touches no database
     cwd = getattr(a, "cwd", None) or os.getcwd()
     if a.cmd == "claim":
