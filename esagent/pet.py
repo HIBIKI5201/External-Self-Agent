@@ -352,6 +352,10 @@ class Pet:
         elif kind == "ai_notify":
             self.say(ev.get("text") or "AI からのお知らせだよ。", secs=10,
                      kind="notice", source="system", ukey=ev.get("key"), voice=False)
+        elif kind == "thinking_narration":
+            if getattr(self, "asking", False):
+                return
+            self.say(ev.get("text") or "うーん…", secs=4, voice=False, record=False)
         elif kind == "chat_events":
             lines, key = ev.get("lines") or [], f"event:{ev['id']}"
             # The server chose and recorded the line (ev["text"]); the cat shows that same line.

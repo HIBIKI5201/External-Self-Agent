@@ -35,6 +35,11 @@ def chat_reply(said, result, via=None):
                 via="voice" if via == "voice" else "text")
 
 
+def thinking_narration(text, stage=""):
+    """Ephemeral thinking filler / stage narration (SPD-2); never stored in messages."""
+    return push("thinking_narration", text=_head(text, 60), stage=str(stage or ""))
+
+
 def since(after):
     with _lock:
         return [e for e in _events if e["id"] > after]

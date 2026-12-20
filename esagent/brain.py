@@ -27,6 +27,7 @@ import write_guard
 import conversation_context
 import conversation_game
 import conversation_state
+import filler
 import playback
 import timer_chat
 import conversation_jobs as jobs
@@ -1319,8 +1320,14 @@ _INTENT_LABELS = {"chat": "雑談・質問として受け取りました", "advi
                   "complete": "完了の報告ですね", "delegate": "Claude Code に任せる準備をします"}
 
 
+_ACTIVE_FILLER = contextvars.ContextVar("active_filler", default=None)
+
+
 def _partial(text):
     jobs.check()
+    active_filler = _ACTIVE_FILLER.get()
+    if active_filler is not None:
+        active_filler.cancel()
     conversation_state.set_partial(visible_partial(text))
 
 
@@ -1857,6 +1864,9 @@ def chat(text, cfg, message_id=None, queued_at=None, selection=None, via=None):
         conversation_state.stage("判断中")
         conversation_state.begin_message(text, message_id)
         _PHRASED.set(False)
+        ftimer = filler.FillerTimer(cfg, speak_voice=(via == "voice"))
+        ftok = _ACTIVE_FILLER.set(ftimer)
+        ftimer.start("判断中")
         result = None
         try:
             # 「うん」 right after the timer's 「次、いく？」 answers the timer, not an offer (#171).
@@ -1876,6 +1886,8 @@ def chat(text, cfg, message_id=None, queued_at=None, selection=None, via=None):
             choices.expose(result)
             return result
         finally:
+            ftimer.cancel()
+            _ACTIVE_FILLER.reset(ftok)
             settle_mode()  # a switch pressed while this reply was made comes after it (#199)
             mid = conversation_state.message_id()
             if mid:

@@ -9,6 +9,9 @@
     "approval_mode": "plan"
   },
   "natural_action_replies": true,
+  "filler_enabled": true,
+  "filler_delay_ms": 900,
+  "filler_voice_enabled": true,
   "llm_log": true,
   "server_log_max_bytes": 1000000,
   "server_log_backups": 7,

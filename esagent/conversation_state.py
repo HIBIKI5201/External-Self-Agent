@@ -16,7 +16,7 @@ class ConversationState:
     def __init__(self):
         self.lock = threading.Lock()
         self.cfg = {}  # the server's config, for asking whether the model is reachable
-        self._progress = {"stage": None, "since": None, "detail": "", "partial": "", "text": "", "message_id": None}
+        self._progress = {"stage": None, "since": None, "detail": "", "partial": "", "narration": "", "steps": [], "text": "", "message_id": None}
 
     def configure(self, cfg):
         self.cfg = cfg
@@ -29,7 +29,7 @@ class ConversationState:
         p["revision"] = token["revision"] if token and name else None
         p["stage"] = name
         if name is None:
-            p.update(since=None, detail="", partial="")
+            p.update(since=None, detail="", partial="", narration="", steps=[])
         elif p["since"] is None:
             p["since"] = time.time()
 
@@ -51,6 +51,14 @@ class ConversationState:
 
     def partial(self):
         return self._progress["partial"]
+
+    def set_narration(self, text, stage=""):
+        p = self._progress
+        p["narration"] = str(text or "")
+        if text:
+            steps = list(p.get("steps") or [])
+            steps.append({"stage": str(stage or p.get("stage") or ""), "text": str(text), "at": round(time.time(), 2)})
+            p["steps"] = steps[-10:]
 
     def begin_message(self, text, message_id):
         self._progress.update(text=text, message_id=message_id)
@@ -76,8 +84,11 @@ class ConversationState:
         p = self._progress
         since = p["since"]
         current = jobs.valid({"key": (db.DB_PATH, p.get("requestId")), "revision": p.get("revision")})
+        active_ok = current or not p.get("requestId")
         return {"busy": since is not None, "stage": p["stage"], "detail": p["detail"],
-                "partial": p["partial"] if current or not p.get("requestId") else "",
+                "partial": p["partial"] if active_ok else "",
+                "narration": p.get("narration", "") if active_ok else "",
+                "steps": list(p.get("steps") or []) if active_ok else [],
                 "requestId": p.get("requestId"), "revision": p.get("revision"),
                 "elapsed": round(time.time() - since, 1) if since else 0}
 
@@ -91,6 +102,7 @@ running = STATE.running
 set_detail = STATE.set_detail
 set_partial = STATE.set_partial
 partial = STATE.partial
+set_narration = STATE.set_narration
 begin_message = STATE.begin_message
 end_message = STATE.end_message
 set_message_id = STATE.set_message_id
