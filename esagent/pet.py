@@ -34,6 +34,13 @@ SCALE = CFG.get("pet_scale", 3)          # cat is ~25px wide in a frame -> ~75px
 CROP = (8, 13, 40, 34)                   # the cat spans x11-36, y16-32 of each 50x50 frame
 KEY = "#ff00fe"                          # this colour is made transparent
 FX_H = 20                                # room above the cat for "z", "…", "♪"
+MARGIN_BOTTOM = 6                        # keep a small gap above the taskbar (PET-1)
+SNAP_BOTTOM_PX = 20                      # magnet-snap to the taskbar top within this distance
+_MONITOR_DEFAULTTONEAREST = 2
+_HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
 
 ANIMS = {  # frames per strip, ms per frame
     "Idle": (10, 120), "Sleeping1": (1, 1000), "Sleeping2": (1, 1000), "Laying": (8, 150),
@@ -55,13 +62,74 @@ def api(path, body=None, timeout=1.5):
         return json.load(r)
 
 
-def work_area():
-    """(left, top, right, bottom) of the desktop without the taskbar."""
-    class RECT(ctypes.Structure):
-        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
-    rc = RECT()
-    ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rc), 0)
-    return rc.l, rc.t, rc.r, rc.b
+class _RECT(ctypes.Structure):
+    _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_ulong),
+    ]
+
+
+def work_area(x=None, y=None, hwnd=None):
+    """(left, top, right, bottom) of the monitor work area without the taskbar (multi-monitor aware)."""
+    user32 = getattr(ctypes, "windll", None) and ctypes.windll.user32
+    if user32 is not None:
+        hmon = None
+        try:
+            if hwnd:
+                hmon = user32.MonitorFromWindow(ctypes.c_void_p(int(hwnd)), _MONITOR_DEFAULTTONEAREST)
+            elif x is not None and y is not None:
+                pt = _POINT(int(x), int(y))
+                hmon = user32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    return rc.l, rc.t, rc.r, rc.b
+        except Exception:
+            pass
+        rc = _RECT()
+        user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rc), 0)
+        return rc.l, rc.t, rc.r, rc.b
+    return 0, 0, 1920, 1040
+
+
+def clamp_to_work_area(x, y, w, h, area, margin_bottom=MARGIN_BOTTOM, snap_px=SNAP_BOTTOM_PX):
+    """Clamp (x, y) into the monitor work area so the cat never hides behind the taskbar."""
+    l, t, r, b = area
+    max_x = max(l, r - w)
+    max_y = max(t, b - h - margin_bottom)
+    cx = min(max(l, int(x)), max_x)
+    cy = min(max(t, int(y)), max_y)
+    if snap_px > 0 and (max_y - cy) <= snap_px:
+        cy = max_y
+    return cx, cy
+
+
+def ensure_topmost(hwnd):
+    """Keep a window topmost without stealing focus (SWP_NOACTIVATE)."""
+    user32 = getattr(ctypes, "windll", None) and ctypes.windll.user32
+    if user32 is None or not hwnd:
+        return False
+    try:
+        return bool(user32.SetWindowPos(
+            ctypes.c_void_p(int(hwnd)),
+            ctypes.c_void_p(_HWND_TOPMOST),
+            0, 0, 0, 0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+        ))
+    except Exception:
+        return False
 
 
 def poll_delay_ms(fails):
@@ -130,7 +198,27 @@ class Pet:
     # ---- placement ------------------------------------------------------------------
     def _visibility_tick(self):
         self._apply_visibility()
+        if not self._hidden:
+            self._ensure_topmost()
         self.root.after(500, self._visibility_tick)
+
+    def _ensure_topmost(self):
+        try:
+            ensure_topmost(self.root.winfo_id())
+            if self.bubble:
+                ensure_topmost(self.bubble.winfo_id())
+        except Exception:
+            pass
+
+    def _clamp_to_work_area(self, x=None, y=None, snap=True):
+        w = getattr(self, "w", 0)
+        h = getattr(self, "h", 0)
+        if x is None:
+            x = self.root.winfo_x()
+        if y is None:
+            y = self.root.winfo_y()
+        area = work_area(x=x + w // 2, y=y + h // 2)
+        return clamp_to_work_area(x, y, w, h, area, snap_px=SNAP_BOTTOM_PX if snap else 0)
 
     def _apply_visibility(self):
         """Hidden while the chat window is shown (#35) or while snoozed (#251); one place decides."""
@@ -141,7 +229,10 @@ class Pet:
                 self._close_bubble()
                 self.root.withdraw()
             else:
+                cx, cy = self._clamp_to_work_area()
+                self.root.geometry(f"{self.w}x{self.h}+{cx}+{cy}")
                 self.root.deiconify()
+                self._ensure_topmost()
 
     def _place(self):
         try:
@@ -149,7 +240,8 @@ class Pet:
             x, y = int(pos["x"]), int(pos["y"])
         except (OSError, ValueError, KeyError):
             l, t, r, b = work_area()
-            x, y = r - self.w - 60, b - self.h
+            x, y = r - self.w - 60, b - self.h - MARGIN_BOTTOM
+        x, y = self._clamp_to_work_area(x, y, snap=True)
         self.root.geometry(f"{self.w}x{self.h}+{x}+{y}")
 
     def _save_pos(self):
@@ -168,7 +260,8 @@ class Pet:
         self.h = (CROP[3] - CROP[1]) * SCALE + FX_H
         self.canvas.config(width=self.w, height=self.h)
         self.canvas.coords(self.fx, self.w - 14, FX_H // 2 + 2)
-        self.root.geometry(f"{self.w}x{self.h}+{right - self.w}+{bottom - self.h}")
+        cx, cy = self._clamp_to_work_area(right - self.w, bottom - self.h, snap=True)
+        self.root.geometry(f"{self.w}x{self.h}+{cx}+{cy}")
         self._save_pos()
 
     def _frames(self, name):
@@ -241,10 +334,13 @@ class Pet:
                           command=lambda fn=fn: (self._close_bubble(), fn and fn())).pack(side="left", padx=2)
         b.update_idletasks()
         bw, bh = b.winfo_width(), b.winfo_height()
-        l, t, r, _ = work_area()
-        x = min(max(l, self.root.winfo_x() + self.w // 2 - bw // 2), r - bw)
+        w = getattr(self, "w", 0)
+        h = getattr(self, "h", 0)
+        l, t, r, _ = work_area(x=self.root.winfo_x() + w // 2, y=self.root.winfo_y() + h // 2)
+        x = min(max(l, self.root.winfo_x() + w // 2 - bw // 2), r - bw)
         y = max(t, self.root.winfo_y() - bh - 2)
         b.geometry(f"+{x}+{y}")
+        ensure_topmost(b.winfo_id())
         # A click anywhere on the bubble closes it, except on its buttons (#170): the toplevel is in every
         # child's bindtags, so it sees clicks on the text too, once; closing on a button's press destroyed
         # the bubble before the button's command could run.
@@ -475,6 +571,10 @@ class Pet:
         moved = self.drag and self.drag[4]
         self.drag = None
         if moved:
+            if getattr(self, "root", None) is not None and hasattr(self, "w") and hasattr(self, "h"):
+                cx, cy = self._clamp_to_work_area(snap=True)
+                self.root.geometry(f"{self.w}x{self.h}+{cx}+{cy}")
+                self._ensure_topmost()
             self._save_pos()
             self.flash("stretch", 1.6)  # put down: a stretch (#279)
         else:  # a single click is just a hello; double-click opens the chat
