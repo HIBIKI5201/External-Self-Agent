@@ -1,6 +1,6 @@
 // 会話モード (#89): telling Es's own voice (heard through the mic) from the user's words.
 const assert = require('node:assert/strict');
-const { isEcho, words, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall } = require('../esagent/static/listen.js');
+const { isEcho, words, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall, splitWakeOneshot, pickWakeCandidate } = require('../esagent/static/listen.js');
 
 const es = ['今は手をつけるべきタスクがありません。新しくやりたいことがあれば教えてください。'];
 
@@ -228,6 +228,22 @@ async function lifecycle() {
   assert.equal(w.button.textContent, '会話モード', 'returns to wake standby after 60s idle');
   assert.match(w.line.textContent, /「Es」待機中/);
 
-  console.log('test_listen.js ok (echo + lifecycle + midway pause + microphone + stall + confidence + wake)');
+  // MIC-2: 2-stage wake correction, one-shot separation, and maxAlternatives=3 rescue
+  for (const ok of ['イーエス', 'えっす', 'エース', 'ねえです', 'おいイエス', 'ねえ明日']) {
+    assert.equal(isWakeCall(ok), true, ok);
+  }
+  for (const ng of ['です', '明日', 'イエス', 'ESの提出', 'エスプレッソ']) {
+    assert.equal(isWakeCall(ng), false, ng);
+  }
+  assert.equal(splitWakeOneshot('Es、今日の予定は？'), '今日の予定は？');
+  assert.equal(splitWakeOneshot('ねえです、タスク見せて'), 'タスク見せて');
+  assert.equal(splitWakeOneshot('エスプレッソ飲みたい'), '');
+  const altResult = Object.assign([{ transcript: 'です' }, { transcript: 'エス' }, { transcript: 'S' }], { isFinal: true });
+  const picked = pickWakeCandidate([altResult], 0);
+  assert.equal(picked.wake, true);
+  assert.equal(picked.text, 'エス');
+  assert.equal(w.sessions[0].maxAlternatives, 3, 'SpeechRecognition must set maxAlternatives=3');
+
+  console.log('test_listen.js ok (echo + lifecycle + midway pause + microphone + stall + confidence + wake + mic2)');
 }
 lifecycle().catch(error => { console.error(error); process.exitCode = 1; });
