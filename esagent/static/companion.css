@@ -133,33 +133,34 @@
 .yt-note a { color: var(--accent); }
 
 /* compact bar (the cat lives on the desktop now) */
-#scene { display: block; height: auto; overflow: visible; }
-#scene #controls { border-left: 0; flex-direction: row; align-items: center; gap: 18px; padding: 8px 18px; flex-wrap: wrap; }
-#scene .pomo-main { min-width: 120px; }
-#scene .pomo-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#scene { display: block; height: auto; overflow: hidden; min-width: 0; max-width: 100%; }
+#scene #controls { border-left: 0; flex-direction: row; align-items: center; gap: 12px 18px; padding: 8px 18px; flex-wrap: wrap; min-width: 0; max-width: 100%; overflow: hidden; }
+#scene .pomo-main { min-width: 0; max-width: 100%; }
+#scene .pomo-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 #scene #pomo-time { font-size: 28px; }
-#esline { display: flex; align-items: center; gap: 8px; padding: 6px 18px; font-size: 13px;
-  background: var(--notice); border-top: 1px solid var(--line); }
+#pomo-task, #catpick { max-width: 100%; }
+#esline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 18px; font-size: 13px;
+  background: var(--notice); border-top: 1px solid var(--line); min-width: 0; max-width: 100%; overflow: hidden; }
 #esline .who { font-weight: 700; color: var(--accent); }
 #esline button { padding: 2px 10px; font-size: 12px; }
 #esline-btns { display: flex; gap: 6px; margin-left: auto; }
 #esline[hidden] { display: none; }
 
 /* the small cat in the bar (#3): 50px frames shown 2x, cropped to the cat (x11-36, y16-32) */
-.bond-row { display: flex; gap: 14px; align-items: flex-start; }
-.cat-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.minicat-row { display: flex; align-items: center; gap: 8px; }
+.bond-row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-start; min-width: 0; max-width: 100%; }
+.cat-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 100%; }
+.minicat-row { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
 #minicat { position: relative; width: 56px; height: 36px; overflow: hidden; cursor: pointer; flex: none;
   border-radius: 10px; background: linear-gradient(#f3e9dc, #e6d6c3); }  /* light cushion: a black cat on a dark theme was invisible */
 #minicat-sprite { position: absolute; left: -20px; top: -31px; width: 100px; height: 100px; image-rendering: pixelated;
   background-repeat: no-repeat; background-position: 0 0; background-size: calc(var(--frames, 1) * 100px) 100px; }
 @keyframes minicat { to { background-position: calc(var(--frames, 1) * -100px) 0; } }
 #minicat-text { font-size: 12px; line-height: 1.4; padding: 4px 8px; border-radius: 8px; background: var(--notice);
-  max-width: 170px; max-height: 3.2em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  max-width: min(170px, 100%); max-height: 3.2em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .pet-toggle { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .pet-toggle input { accent-color: var(--accent); }
-.voice-row { display: flex; align-items: center; gap: 6px; }
-.voice-row input[type=range] { width: 70px; accent-color: var(--accent); }
+.voice-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.voice-row input[type=range] { width: 70px; max-width: 100%; accent-color: var(--accent); }
 .voice-row button { padding: 1px 7px; font-size: 12px; }
 #voice-status { font-size: 11px; color: var(--muted); }
 #voice-status.error { color: #c0563f; }
