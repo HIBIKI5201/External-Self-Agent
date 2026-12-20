@@ -42,6 +42,10 @@ class TimedOut(Unavailable):
         super().__init__(f"返事に {seconds} 秒以上かかったので打ち切りました（Gemini CLI）。")
 
 
+class RateLimited(Unavailable):
+    """Gemini CLI returned HTTP 429 / RESOURCE_EXHAUSTED."""
+
+
 def settings(cfg):
     own = cfg.get("gemini") if isinstance(cfg.get("gemini"), dict) else {}
     return {**DEFAULTS, **own}
@@ -356,7 +360,10 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     stderr_text = "".join(stderr_chunks).strip()
     if proc.returncode != 0 and not text.strip():
         detail = (stream_error or stderr_text or f"exit {proc.returncode}")[:300]
-        offline_hint = any(w in detail.lower() for w in ("enotfound", "econnrefused", "etimedout", "network", "fetch failed"))
+        low = detail.lower()
+        if any(w in low for w in ("429", "resource_exhausted", "rate limit", "quota exceeded", "too many requests")):
+            raise RateLimited(f"Gemini CLI がレート制限（429）を返しました: {detail}")
+        offline_hint = any(w in low for w in ("enotfound", "econnrefused", "etimedout", "network", "fetch failed"))
         _down(f"Gemini CLI がエラーを返しました: {detail}", retry, offline_hint=offline_hint)
 
     if not text.strip():
@@ -371,10 +378,32 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     else:
         msg = {"role": "assistant", "content": text.strip()}
 
+    usage_meta = stats.get("usageMetadata") if isinstance(stats.get("usageMetadata"), dict) else {}
+    prompt_t = stats.get("input_tokens") if stats.get("input_tokens") is not None else usage_meta.get("promptTokenCount")
+    output_t = stats.get("output_tokens") if stats.get("output_tokens") is not None else usage_meta.get("candidatesTokenCount")
+    thought_t = (
+        stats.get("thoughts_tokens")
+        if stats.get("thoughts_tokens") is not None
+        else stats.get("thought_tokens")
+        if stats.get("thought_tokens") is not None
+        else usage_meta.get("thoughtsTokenCount")
+    )
+    cached_t = (
+        stats.get("cached")
+        if stats.get("cached") is not None
+        else stats.get("cached_tokens")
+        if stats.get("cached_tokens") is not None
+        else usage_meta.get("cachedContentTokenCount")
+    )
+    total_t = stats.get("total_tokens") if stats.get("total_tokens") is not None else usage_meta.get("totalTokenCount")
+
     return {
         "message": msg,
         "done_reason": "stop",
-        "prompt_eval_count": stats.get("input_tokens"),
-        "eval_count": stats.get("output_tokens"),
+        "prompt_eval_count": prompt_t,
+        "eval_count": output_t,
+        "thought_tokens": thought_t,
+        "cached_tokens": cached_t,
+        "total_tokens": total_t,
         "total_duration": (stats.get("duration_ms") or 0) * 1_000_000,
     }

@@ -1040,6 +1040,8 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     speech.promote_process_priority()
     db.init()
+    import llm_usage
+    llm_usage.purge_old(CFG)
     db.sync_projects(CFG)
     threading.Thread(target=_setup_projects, name="es-agent-setup", daemon=True).start()
     os.makedirs(CFG["default_folder"], exist_ok=True)

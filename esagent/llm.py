@@ -9,6 +9,7 @@ import time
 
 import conversation_jobs as jobs
 import gemini
+import llm_usage
 
 
 class LLMError(Exception):
@@ -27,11 +28,16 @@ class LLMTimeout(LLMError):
         super().__init__(f"返事に {seconds} 秒以上かかったので打ち切りました（Gemini CLI）。")
 
 
+class LLMRateLimitError(LLMError):
+    """LLM backend returned HTTP 429 / quota exhaustion."""
+
+
 CONNECT_ERROR = "Gemini CLI に接続できません。ネット接続と Gemini CLI のログイン状態を確認してください。"
 # The latest failed request, for status_question.status_lines: {"kind": "timeout"|"connect", "at": time, "seconds": n}.
 LAST_ERROR = {}
 
 _VALIDATION = contextvars.ContextVar("validation", default=None)
+_STAGE = contextvars.ContextVar("llm_stage", default=None)
 
 
 @contextmanager
@@ -42,6 +48,16 @@ def validation_attempt(stage, attempt):
         yield
     finally:
         _VALIDATION.reset(token)
+
+
+@contextmanager
+def stage(name):
+    """Tag the current call stage (router / reply / chat_fast / agent_loop / tool) for llm_usage."""
+    token = _STAGE.set(name)
+    try:
+        yield
+    finally:
+        _STAGE.reset(token)
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.S)
@@ -84,16 +100,48 @@ def _log(cfg, body, data, started, error=None):
         pass  # logging must never break a reply
 
 
+def _record_usage(cfg, body, data, started, status="ok", error_detail=""):
+    provider_name = body.get("provider") or "gemini_cli"
+    model_name = body.get("model") or gemini.model_name(cfg)
+    kind = "tools" if "tools" in body else "json" if "format" in body else "text"
+    val = _VALIDATION.get() or {}
+    call_stage = _STAGE.get() or val.get("stage") or ("tool" if kind == "tools" else "router" if kind == "json" else "reply")
+    tok = jobs.CURRENT.get()
+    req_id = tok["key"][1] if isinstance(tok, dict) and isinstance(tok.get("key"), tuple) and len(tok["key"]) >= 2 else ""
+    elapsed_ms = round((time.time() - started) * 1000)
+    reset_tz = llm_usage.reset_tz_for(cfg, provider_name, model_name)
+    llm_usage.record(
+        provider=provider_name,
+        model=model_name,
+        stage=call_stage,
+        kind=kind,
+        usage=data,
+        elapsed_ms=elapsed_ms,
+        status=status,
+        error_detail=error_detail,
+        request_id=req_id,
+        reset_tz=reset_tz,
+    )
+
+
 def _call(cfg, body, timeout, on_text=None):
-    """Send one request to Gemini CLI, log it, and convert failures to LLMError / LLMTimeout."""
+    """Send one request to Gemini CLI, log it, record usage, and convert failures to LLMError / LLMTimeout."""
     started = time.time()
-    logged_body = {**body, "model": "gemini-cli:" + gemini.model_name(cfg)}
+    logged_body = {**body, "model": "gemini-cli:" + (body.get("model") or gemini.model_name(cfg))}
     try:
         data = gemini.request(cfg, body, timeout=timeout, on_text=on_text, cancel_check=jobs.check)
     except gemini.TimedOut as e:
         LAST_ERROR.update(kind="timeout", at=time.time(), seconds=e.seconds)
         err = LLMTimeout(e.seconds)
         _log(cfg, logged_body, None, started, error=str(err))
+        _record_usage(cfg, body, None, started, status="timeout", error_detail=str(err))
+        log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
+        raise err from None
+    except gemini.RateLimited as e:
+        LAST_ERROR.update(kind="rate_limit", at=time.time(), seconds=None)
+        err = LLMRateLimitError(str(e))
+        _log(cfg, logged_body, None, started, error=str(err))
+        _record_usage(cfg, body, None, started, status="rate_limited", error_detail=str(err))
         log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
         raise err from None
     except gemini.Unavailable as e:
@@ -104,10 +152,12 @@ def _call(cfg, body, timeout, on_text=None):
         else:
             err = LLMError(msg)
         _log(cfg, logged_body, None, started, error=str(err))
+        _record_usage(cfg, body, None, started, status="error", error_detail=str(err))
         log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
         raise err from None
     LAST_ERROR.clear()
     _log(cfg, logged_body, data, started)
+    _record_usage(cfg, body, data, started, status="ok")
     jobs.check()
     return data
 
