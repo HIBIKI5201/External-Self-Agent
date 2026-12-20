@@ -1,9 +1,33 @@
 {
   "port": 8765,
   "history_tokens": 4000,
+  "llm": {
+    "provider": "gemini_cli",
+    "tiers": {
+      "fast": {
+        "model": "gemini-2.5-flash",
+        "timeout_seconds": 45
+      },
+      "deep": {
+        "model": "gemini-2.5-pro",
+        "timeout_seconds": 120
+      }
+    },
+    "providers": {
+      "gemini_cli": {
+        "command": "gemini",
+        "model": "auto",
+        "timeout_seconds": 90,
+        "retry_seconds": 30,
+        "approval_mode": "plan"
+      }
+    }
+  },
   "gemini": {
     "command": "gemini",
     "model": "auto",
+    "fast_model": "gemini-2.5-flash",
+    "deep_model": "gemini-2.5-pro",
     "timeout_seconds": 90,
     "retry_seconds": 30,
     "approval_mode": "plan"
@@ -77,6 +101,7 @@
   "voicevox_style": "ノーマル",
   "voicevox_idle_minutes": 30,
   "voice_max_chars": 200,
+  "voice_stream_sentences": true,
   "listen_silence_ms": 1200,
   "listen_incomplete_ms": 3000,
   "listen_merge_ms": 15000,

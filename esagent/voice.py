@@ -211,9 +211,91 @@ def recent_lines():
 
 def reply(cfg, result, key=None):
     """Read a finished chat reply aloud (not one still waiting for the model)."""
-    if isinstance(result, dict) and not result.get("pending") and result.get("reply"):
+    if isinstance(result, dict) and not result.get("pending") and not result.get("spoken") and result.get("reply"):
         return say(cfg, result["reply"], key=key)
     return False
+
+
+_SENTENCE_END_RE = re.compile(r"[。！？!?]+|\n+")
+
+
+class StreamSpeaker:
+    """Sentence-level streaming TTS helper (SPD-1): queues completed sentences as chunks arrive."""
+
+    def __init__(self, cfg, base_key, enabled=None):
+        self.cfg = cfg or {}
+        self.base_key = str(base_key or f"stream:{time.time_ns()}")
+        if enabled is None:
+            self.enabled = bool(self.cfg.get("voice_stream_sentences", True)) and bool(settings().get("enabled"))
+        else:
+            self.enabled = bool(enabled)
+        self.max_chars = max(1, int(self.cfg.get("voice_max_chars", 200)))
+        self._cursor = 0
+        self._seq = 0
+        self._spoken_chars = 0
+        self._limit_notified = False
+        self._spoken = False
+
+    @property
+    def spoken(self):
+        return self._spoken
+
+    @staticmethod
+    def _inside_code_fence(text):
+        return (text.count("```") % 2) == 1
+
+    def _emit(self, segment):
+        if not self.enabled or self._limit_notified:
+            return
+        jobs.check()
+        remaining = self.max_chars - self._spoken_chars
+        if remaining <= 0:
+            self._limit_notified = True
+            if say(self.cfg, "続きは画面で見てね。", key=f"{self.base_key}:limit"):
+                self._spoken = True
+            return
+        clean = speakable(segment, max_chars=max(remaining, 1))
+        if not clean:
+            return
+        if len(clean) > remaining or "続きは画面で見てね。" in clean:
+            self._limit_notified = True
+        self._seq += 1
+        if say(self.cfg, clean, key=f"{self.base_key}:s{self._seq}"):
+            self._spoken = True
+            self._spoken_chars += len(clean)
+
+    def feed(self, full_text):
+        """Inspect accumulated streaming text and queue any newly completed sentences."""
+        if not self.enabled or self._limit_notified:
+            return
+        text = str(full_text or "")
+        if len(text) <= self._cursor:
+            return
+        pending = text[self._cursor:]
+        last_end = 0
+        for m in _SENTENCE_END_RE.finditer(pending):
+            abs_end = self._cursor + m.end()
+            if self._inside_code_fence(text[:abs_end]):
+                continue
+            seg = pending[last_end:m.end()]
+            last_end = m.end()
+            self._emit(seg)
+            if self._limit_notified:
+                break
+        if last_end > 0:
+            self._cursor += last_end
+
+    def flush(self, final_text=None):
+        """Queue any remaining tail text after generation finishes."""
+        if not self.enabled or self._limit_notified:
+            return
+        text = str(final_text or "")
+        if len(text) > self._cursor:
+            tail = text[self._cursor:].strip()
+            self._cursor = len(text)
+            if tail:
+                self._emit(tail)
+
 
 
 def stop_request(request_id):

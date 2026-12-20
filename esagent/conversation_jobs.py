@@ -315,7 +315,8 @@ def _work(request_id, revision, body, cfg, operation):
                         con.execute("UPDATE messages SET status='joined' WHERE request_id=? AND role='user' "
                                     "AND request_revision = ?", (request_id, revision))
                 import voice
-                voice.reply(cfg, result, key=f"job:{request_id}:{revision}")
+                if not result.get("spoken"):
+                    voice.reply(cfg, result, key=f"job:{request_id}:{revision}")
                 import events
                 events.chat_reply(body.get("said") or body.get("text"), result, via=body.get("via"))
     except Stopped as e:
