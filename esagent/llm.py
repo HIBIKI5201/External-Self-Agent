@@ -10,6 +10,7 @@ import time
 import conversation_jobs as jobs
 import gemini
 import llm_usage
+import providers
 
 
 class LLMError(Exception):
@@ -21,7 +22,7 @@ log = logging.getLogger("esagent.llm")
 
 
 class LLMTimeout(LLMError):
-    """Gemini CLI answered nothing within the time limit (#198)."""
+    """LLM backend answered nothing within the time limit (#198)."""
 
     def __init__(self, seconds):
         self.seconds = seconds
@@ -31,6 +32,9 @@ class LLMTimeout(LLMError):
 class LLMRateLimitError(LLMError):
     """LLM backend returned HTTP 429 / quota exhaustion."""
 
+    def __init__(self, message, retry_after=None):
+        self.retry_after = retry_after
+        super().__init__(message)
 
 CONNECT_ERROR = "Gemini CLI に接続できません。ネット接続と Gemini CLI のログイン状態を確認してください。"
 # The latest failed request, for status_question.status_lines: {"kind": "timeout"|"connect", "at": time, "seconds": n}.
@@ -78,6 +82,8 @@ def _log(cfg, body, data, started, error=None):
         rec = {
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "kind": "tools" if "tools" in body else "json" if "format" in body else "text",
+            "provider": body.get("provider") or "gemini_cli",
+            "tier": body.get("tier"),
             "model": body["model"],
             "options": body.get("options"),
             "messages": body["messages"],
@@ -124,27 +130,59 @@ def _record_usage(cfg, body, data, started, status="ok", error_detail=""):
     )
 
 
+def _result_to_data(res: providers.LLMResult) -> dict:
+    msg = {"role": "assistant", "content": res.content}
+    if res.tool_calls:
+        msg["tool_calls"] = res.tool_calls
+    return {
+        "message": msg,
+        "done_reason": res.done_reason or "stop",
+        "prompt_eval_count": res.usage.prompt_tokens,
+        "eval_count": res.usage.output_tokens,
+        "thought_tokens": res.usage.thought_tokens,
+        "cached_tokens": res.usage.cached_tokens,
+        "total_tokens": res.usage.total_tokens,
+        "total_duration": (res.duration_ms or 0) * 1_000_000,
+    }
+
+
 def _call(cfg, body, timeout, on_text=None):
-    """Send one request to Gemini CLI, log it, record usage, and convert failures to LLMError / LLMTimeout."""
+    """Send one request via the resolved LLM provider, log it, record usage, and convert failures to LLMError."""
     started = time.time()
-    logged_body = {**body, "model": "gemini-cli:" + (body.get("model") or gemini.model_name(cfg))}
+    provider_name = body.get("provider") or "gemini_cli"
+    chosen_model = body.get("model") or gemini.model_name(cfg)
+    logged_body = {**body, "provider": provider_name, "model": f"{provider_name}:{chosen_model}"}
     try:
-        data = gemini.request(cfg, body, timeout=timeout, on_text=on_text, cancel_check=jobs.check)
-    except gemini.TimedOut as e:
+        provider = providers.get_provider(provider_name)
+        if provider_name == "gemini_cli" and isinstance(provider, providers.GeminiCLIProvider):
+            data = gemini.request(cfg, body, timeout=timeout, on_text=on_text, cancel_check=jobs.check)
+        else:
+            req = providers.LLMRequest(
+                messages=body["messages"],
+                model=chosen_model,
+                schema=body.get("format"),
+                tools=body.get("tools"),
+                options=body.get("options"),
+                timeout=timeout,
+                tier=body.get("tier"),
+            )
+            res = provider.complete(cfg, req, on_text=on_text, cancel_check=jobs.check)
+            data = _result_to_data(res)
+    except (gemini.TimedOut, providers.ProviderTimeout) as e:
         LAST_ERROR.update(kind="timeout", at=time.time(), seconds=e.seconds)
         err = LLMTimeout(e.seconds)
         _log(cfg, logged_body, None, started, error=str(err))
         _record_usage(cfg, body, None, started, status="timeout", error_detail=str(err))
-        log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
+        log.warning("%s: %s (%d ms)", provider_name, err, (time.time() - started) * 1000)
         raise err from None
-    except gemini.RateLimited as e:
+    except (gemini.RateLimited, providers.ProviderRateLimitError) as e:
         LAST_ERROR.update(kind="rate_limit", at=time.time(), seconds=None)
-        err = LLMRateLimitError(str(e))
+        err = LLMRateLimitError(str(e), retry_after=getattr(e, "retry_after", None))
         _log(cfg, logged_body, None, started, error=str(err))
         _record_usage(cfg, body, None, started, status="rate_limited", error_detail=str(err))
-        log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
+        log.warning("%s: %s (%d ms)", provider_name, err, (time.time() - started) * 1000)
         raise err from None
-    except gemini.Unavailable as e:
+    except (gemini.Unavailable, providers.ProviderError) as e:
         LAST_ERROR.update(kind="connect", at=time.time(), seconds=None)
         msg = str(e)
         if "接続できません" in msg or "見つかりません" in msg:
@@ -153,7 +191,7 @@ def _call(cfg, body, timeout, on_text=None):
             err = LLMError(msg)
         _log(cfg, logged_body, None, started, error=str(err))
         _record_usage(cfg, body, None, started, status="error", error_detail=str(err))
-        log.warning("gemini-cli: %s (%d ms)", err, (time.time() - started) * 1000)
+        log.warning("%s: %s (%d ms)", provider_name, err, (time.time() - started) * 1000)
         raise err from None
     LAST_ERROR.clear()
     _log(cfg, logged_body, data, started)
@@ -170,13 +208,16 @@ def _post(cfg, body, timeout, on_text=None):
     return text
 
 
-def chat(cfg, messages, schema=None, options=None, think=False, on_text=None, timeout=None):
-    """One chat completion via Gemini CLI."""
+def chat(cfg, messages, schema=None, options=None, think=False, on_text=None, timeout=None, tier=None):
+    """One chat completion via the configured LLM provider and tier."""
     jobs.check()
-    s = gemini.settings(cfg)
-    limit = max(1, min(300, int(timeout or s["timeout_seconds"])))
+    effective_tier = tier or ("deep" if think else None)
+    provider_name, model_name, resolved_timeout = providers.resolve_tier(cfg, effective_tier)
+    limit = max(1, min(300, int(timeout or resolved_timeout)))
     body = {
-        "model": gemini.model_name(cfg),
+        "provider": provider_name,
+        "tier": effective_tier,
+        "model": model_name,
         "messages": messages,
         "stream": on_text is not None,
         "options": {"temperature": 0.2, **(options or {})},
@@ -186,13 +227,15 @@ def chat(cfg, messages, schema=None, options=None, think=False, on_text=None, ti
     return _post(cfg, body, limit, on_text)
 
 
-def chat_tools(cfg, messages, tools, options=None, timeout=None):
-    """One step of a tool-using conversation via Gemini CLI."""
+def chat_tools(cfg, messages, tools, options=None, timeout=None, tier="deep"):
+    """One step of a tool-using conversation via the configured LLM provider."""
     jobs.check()
-    s = gemini.settings(cfg)
-    limit = max(1, min(300, int(timeout or s["timeout_seconds"])))
+    provider_name, model_name, resolved_timeout = providers.resolve_tier(cfg, tier)
+    limit = max(1, min(300, int(timeout or resolved_timeout)))
     body = {
-        "model": gemini.model_name(cfg),
+        "provider": provider_name,
+        "tier": tier,
+        "model": model_name,
         "messages": messages,
         "tools": tools,
         "stream": False,
