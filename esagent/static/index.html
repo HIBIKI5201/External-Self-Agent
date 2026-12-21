@@ -101,20 +101,30 @@ header button { padding: 4px 10px; font-size: 12.5px; white-space: nowrap; }
 #voice-popover { top: auto; bottom: calc(100% + 8px); right: 0; min-width: 260px; }
 .voice-pop-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .voice-pop-row label { font-size: 12px; color: var(--muted); }
-main.app-shell { display: grid; grid-template-columns: 56px minmax(0, 1fr) minmax(0, 380px); min-height: 0; min-width: 0; overflow: hidden; }
+main.app-shell { display: grid; grid-template-columns: 56px minmax(0, 1fr) minmax(0, var(--inspector-w, 380px)); min-height: 0; min-width: 0; overflow: hidden; position: relative; }
 #left-rail {
   display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 6px;
   border-right: 1px solid var(--line); background: var(--panel); min-height: 0;
 }
-#left-rail button {
+#left-rail button, #left-rail a {
   width: 42px; height: 42px; padding: 0; border-radius: 10px; display: grid; place-items: center;
-  font-size: 18px; background: transparent; color: var(--muted); border: 1px solid transparent;
+  font-size: 18px; background: transparent; color: var(--muted); border: 1px solid transparent; text-decoration: none;
 }
-#left-rail button:hover { color: var(--ink); background: var(--notice); }
+#left-rail button:hover, #left-rail a:hover { color: var(--ink); background: var(--notice); }
 #left-rail button.active { background: var(--user); color: var(--accent); border-color: var(--accent); }
 #left-rail .rail-spacer { flex: 1; }
-@media (max-width: 820px) { main.app-shell { grid-template-columns: 56px minmax(0, 1fr); } aside { border-left: 0; border-top: 1px solid var(--line); }
-  #sidescroll { max-height: 50vh; } }
+#inspector-resizer {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 5px; cursor: col-resize; z-index: 5;
+}
+#inspector-resizer:hover, #inspector-resizer.dragging { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+#drawer-backdrop { position: fixed; inset: 48px 0 0 0; background: rgba(0,0,0,.35); z-index: 20; }
+#drawer-backdrop[hidden] { display: none; }
+#mobile-tabs { display: none; }
+@container inspector (max-width: 320px) {
+  .inspector-tabs { gap: 2px; padding: 6px; }
+  .inspector-tab-btn { font-size: 11px; padding: 4px 2px; }
+  form#add { grid-template-columns: 1fr; }
+}
 
 /* chat */
 #chat { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; min-height: 0; min-width: 0; overflow: hidden; }
@@ -174,8 +184,8 @@ button {
 button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
 button:disabled { opacity: .5; cursor: default; }
 
-/* side panel (App Shell right inspector, UI-2) */
-aside { border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
+/* side panel (App Shell right inspector, UI-2 + UI-3) */
+aside { position: relative; container-type: inline-size; container-name: inspector; border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
 .inspector-tabs {
   flex: none; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 8px 10px;
   border-bottom: 1px solid var(--line); background: var(--panel);
@@ -248,11 +258,35 @@ body.hide-side aside { display: none; }
 body.hide-bar #scene #controls { display: none; }
 @media (max-width: 1100px) {
   header { gap: 6px 8px; padding: 0 10px; }
-  main.app-shell { grid-template-columns: 56px minmax(0, 1fr) minmax(0, 300px); }
   #log { padding: 12px; }
   .msg { max-width: 92%; }
   form#send { gap: 6px; padding: 8px 12px 10px; }
   #scene #controls { gap: 10px; padding: 6px 12px; }
+}
+@media (min-width: 760px) and (max-width: 1099px) {
+  main.app-shell { grid-template-columns: 56px minmax(0, 1fr); }
+  aside#inspector {
+    position: fixed; top: 48px; right: 0; bottom: 0; width: min(380px, 85vw); z-index: 25;
+    transform: translateX(100%); transition: transform .2s ease; box-shadow: -8px 0 24px rgba(0,0,0,.25);
+  }
+  body.drawer-open aside#inspector { transform: translateX(0); }
+  #inspector-resizer { display: none; }
+}
+@media (max-width: 759px) {
+  body { grid-template-rows: auto 1fr auto; }
+  main.app-shell { grid-template-columns: minmax(0, 1fr); }
+  #left-rail, #inspector-resizer { display: none; }
+  aside#inspector { display: none; border-left: 0; }
+  body.narrow-inspector #chat { display: none; }
+  body.narrow-inspector aside#inspector { display: flex; }
+  #mobile-tabs {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; padding: 4px 6px;
+    border-top: 1px solid var(--line); background: var(--panel);
+  }
+  #mobile-tabs button {
+    background: transparent; color: var(--muted); font-size: 11.5px; padding: 6px 2px; border-radius: 8px;
+  }
+  #mobile-tabs button.active { background: var(--user); color: var(--accent); }
 }
 @media (max-height: 640px) {
   #scene #controls { padding: 4px 12px; }
@@ -297,9 +331,11 @@ body.hide-bar #scene #controls { display: none; }
     <button type="button" data-tab="timer" title="タイマー・Es" aria-pressed="false">⏱</button>
     <button type="button" data-tab="agents" title="エージェント・引き継ぎ" aria-pressed="false">🤖</button>
     <span class="rail-spacer"></span>
+    <a id="rail-usage" href="/usage" title="LLM 使用量ダッシュボード">📊</a>
     <button id="rail-bgm" type="button" title="BGM">♪</button>
     <button id="rail-admin" type="button" title="管理画面">⚙</button>
   </nav>
+  <div id="drawer-backdrop" hidden></div>
   <section id="chat">
     <div id="log"></div>
     <div id="listen-line" hidden></div>
@@ -335,6 +371,7 @@ body.hide-bar #scene #controls { display: none; }
     </form>
   </section>
   <aside id="inspector">
+    <div id="inspector-resizer" title="ドラッグで幅を調整"></div>
     <div class="inspector-tabs" role="tablist" aria-label="インスペクタ">
       <button type="button" class="inspector-tab-btn active" role="tab" data-tab="tasks" aria-selected="true">タスク</button>
       <button type="button" class="inspector-tab-btn" role="tab" data-tab="calendar" aria-selected="false">予定</button>
@@ -377,6 +414,13 @@ body.hide-bar #scene #controls { display: none; }
     </section>
   </aside>
 </main>
+<nav id="mobile-tabs" aria-label="モバイル切替">
+  <button type="button" data-mobile-view="chat" class="active">💬 会話</button>
+  <button type="button" data-tab="tasks">☑ タスク</button>
+  <button type="button" data-tab="calendar">📅 予定</button>
+  <button type="button" data-tab="timer">⏱ タイマー</button>
+  <button type="button" data-tab="agents">🤖 連携</button>
+</nav>
 <script src="/static/layout.js"></script>
 <script src="/static/companion.js"></script>
 <script src="/static/listen.js"></script>
