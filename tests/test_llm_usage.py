@@ -117,9 +117,78 @@ def test_llm_call_records_ok_and_429_and_is_scratch_table():
         assert rows[1]["status"] == "rate_limited" and "429" in rows[1]["error_detail"]
 
 
+def test_summary_analytics_export_and_limits():
+    import json
+    with Sandbox(copy_real=False) as sb:
+        t0 = dt.datetime(2026, 12, 20, 10, 0, 0, tzinfo=dt.timezone.utc)
+        llm_usage.record(
+            "gemini_cli", "gemini-2.5-flash", stage="chat_fast",
+            usage={"prompt_tokens": 100, "output_tokens": 50, "thought_tokens": 20, "cached_tokens": 10},
+            elapsed_ms=320, now_utc=t0,
+        )
+        llm_usage.record(
+            "gemini_cli", "gemini-2.5-flash", stage="router",
+            status="rate_limited", error_detail="429 RESOURCE_EXHAUSTED",
+            elapsed_ms=110, now_utc=t0 - dt.timedelta(seconds=20),
+        )
+        llm_usage.record(
+            "openai_compat", "gpt-4o-mini", stage="deep",
+            usage={"prompt_tokens": 400, "output_tokens": 100},
+            elapsed_ms=900, now_utc=t0 - dt.timedelta(days=2),
+        )
+
+        s_all = llm_usage.summary(sb.cfg, now_utc=t0)
+        assert s_all["totals"]["requests"] == 2
+        assert s_all["totals"]["rate_limited"] == 1
+        assert s_all["totals"]["rpm"] == 2
+        assert s_all["totals"]["total_tokens"] == 170
+        assert "gemini_cli" in s_all["providers"] and "openai_compat" in s_all["providers"]
+
+        a_7 = llm_usage.analytics(sb.cfg, days=7, now_utc=t0)
+        assert len(a_7["daily"]) == 7
+        assert sum(d["requests"] for d in a_7["daily"]) == 3
+        assert any(r["stage"] == "chat_fast" for r in a_7["by_stage"])
+        assert len(a_7["recent"]) == 3
+
+        a_prov = llm_usage.analytics(sb.cfg, days=7, provider="openai_compat", now_utc=t0)
+        assert sum(d["requests"] for d in a_prov["daily"]) == 1
+
+        csv_bytes, csv_ct, csv_name = llm_usage.export_rows(days=7, fmt="csv", now_utc=t0)
+        assert "text/csv" in csv_ct and csv_name.endswith(".csv")
+        assert b"prompt_tokens" in csv_bytes and b"gemini-2.5-flash" in csv_bytes
+
+        json_bytes, json_ct, json_name = llm_usage.export_rows(days=7, fmt="json", provider="gemini_cli", now_utc=t0)
+        assert "application/json" in json_ct and json_name.endswith(".json")
+        parsed = json.loads(json_bytes.decode("utf-8"))
+        assert len(parsed) == 2
+
+        saved = llm_usage.save_limits(sb.cfg, {
+            "provider": "gemini_cli", "model": "gemini-2.5-flash",
+            "rpd": 500, "rpm": 30, "tpm": 120000, "warn_pct": 75, "usage_cache_days": 14,
+        })
+        assert saved["limit"]["rpd"] == 500 and saved["usage_cache_days"] == 14
+        assert llm_usage.get_rate_limits(sb.cfg)["gemini_cli"]["gemini-2.5-flash"]["rpd"] == 500
+
+        desc = llm_usage.describe(sb.cfg, provider="gemini_cli", now_utc=t0)
+        assert "gemini_cli" in desc and "429: 1回" in desc
+
+
+def test_server_usage_routes():
+    import server
+    get_exact = server.GET[0]
+    post_exact = server.POST[0]
+    for path in ("/usage", "/api/usage/llm", "/api/usage/gemini", "/api/usage/llm/export"):
+        assert path in get_exact, f"missing GET route {path}"
+    assert "/api/usage/llm/limits" in post_exact
+    usage_html = os.path.join(os.path.dirname(__file__), "..", "esagent", "static", "usage.html")
+    assert os.path.isfile(usage_html)
+
+
 if __name__ == "__main__":
     test_record_multi_provider_and_total_token_completion()
     test_pt_reset_boundary_standard_and_dst()
     test_purge_old_deletes_rows_older_than_cache_days()
     test_llm_call_records_ok_and_429_and_is_scratch_table()
+    test_summary_analytics_export_and_limits()
+    test_server_usage_routes()
     print("test_llm_usage ok")

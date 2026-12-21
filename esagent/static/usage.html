@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM 使用量ダッシュボード — E.S. Agent</title>
+<style>
+:root {
+  --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1c1a; --muted: #6d6a64; --line: #e4e1da;
+  --accent: #6a4bd8; --accent-ink: #ffffff; --ok: #2f8a4f; --warn: #d4891c; --bad: #c44536;
+  --c-prompt: #6a4bd8; --c-output: #2f8a4f; --c-thought: #d4891c; --c-cached: #4c8bf5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161514; --panel: #1f1e1c; --ink: #ecebe7; --muted: #9c988f; --line: #33312d;
+    --accent: #9b83ff; --accent-ink: #14121c; --ok: #6cc58b; --warn: #e0b050; --bad: #f0906a;
+    --c-prompt: #9b83ff; --c-output: #6cc58b; --c-thought: #e0b050; --c-cached: #6ea8fe;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 "Segoe UI", "Yu Gothic UI", sans-serif; }
+header {
+  display: flex; align-items: center; gap: 10px; padding: 10px 18px;
+  background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap;
+}
+header h1 { font-size: 16px; margin: 0; }
+header h1 span { color: var(--accent); }
+.spacer { flex: 1; }
+button, select, input {
+  font: inherit; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--ink); padding: 5px 10px;
+}
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); cursor: pointer; }
+button.ghost { background: transparent; cursor: pointer; }
+main { max-width: 1120px; margin: 0 auto; padding: 18px; display: grid; gap: 16px; }
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+.card h2 { font-size: 12.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+.kpi { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.bar-track { height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 8px; }
+.bar-fill { height: 100%; border-radius: 999px; background: var(--ok); transition: width .25s; }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.bad { background: var(--bad); }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+#chart-wrap svg { width: 100%; height: 220px; display: block; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11.5px; }
+.pill.ok { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.pill.rate_limited { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+.pill.error { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
+form#limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; align-items: end; }
+form#limits-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+#save-msg { font-size: 12.5px; color: var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>E.S.</span> LLM 使用量</h1>
+  <a href="/" style="color:var(--accent);text-decoration:none;font-size:13px;">← チャットへ戻る</a>
+  <span class="spacer"></span>
+  <select id="prov-filter" title="プロバイダ絞り込み"><option value="">すべてのプロバイダ</option></select>
+  <select id="days-filter" title="表示期間">
+    <option value="7">直近 7 日</option>
+    <option value="3">直近 3 日</option>
+    <option value="1">本日のみ</option>
+  </select>
+  <button id="refresh-btn" class="ghost">更新</button>
+  <button id="export-csv" class="ghost">CSV</button>
+  <button id="export-json" class="ghost">JSON</button>
+</header>
+<main>
+  <section class="grid-3">
+    <div class="card">
+      <h2>本日のリクエスト (RPD)</h2>
+      <div class="kpi" id="kpi-rpd">-</div>
+      <div class="bar-track"><div class="bar-fill" id="bar-rpd" style="width:0%"></div></div>
+      <div class="sub" id="sub-reset">リセットまで: -</div>
+    </div>
+    <div class="card">
+      <h2>直近1分 (RPM / TPM)</h2>
+      <div class="kpi" id="kpi-rpm">-</div>
+      <div class="bar-track"><div class="bar-fill" id="bar-tpm" style="width:0%"></div></div>
+      <div class="sub" id="sub-tpm">TPM: -</div>
+    </div>
+    <div class="card">
+      <h2>本日のトークン合計 / 429</h2>
+      <div class="kpi" id="kpi-tokens">-</div>
+      <div class="sub" id="sub-429">429制限: 0 / エラー: 0</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>日別トークン推移（JST・積み上げ）</h2>
+    <div class="legend">
+      <span><i style="background:var(--c-prompt)"></i>入力 (Prompt)</span>
+      <span><i style="background:var(--c-output)"></i>出力 (Output)</span>
+      <span><i style="background:var(--c-thought)"></i>思考 (Thought)</span>
+      <span><i style="background:var(--c-cached)"></i>キャッシュ (Cached)</span>
+    </div>
+    <div id="chart-wrap"></div>
+  </section>
+
+  <section class="grid-3" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));">
+    <div class="card">
+      <h2>ステージ別内訳</h2>
+      <table>
+        <thead><tr><th>ステージ</th><th class="num">回数</th><th class="num">トークン</th><th class="num">平均ms</th></tr></thead>
+        <tbody id="stage-body"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>モデル別内訳</h2>
+      <table>
+        <thead><tr><th>プロバイダ / モデル</th><th class="num">回数</th><th class="num">トークン</th><th class="num">429</th></tr></thead>
+        <tbody id="model-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>上限・警告しきい値の設定</h2>
+    <form id="limits-form">
+      <label>プロバイダ<input name="provider" value="gemini_cli" required></label>
+      <label>モデル<input name="model" value="auto" required></label>
+      <label>RPD上限<input name="rpd" type="number" min="0" value="1000" required></label>
+      <label>RPM上限<input name="rpm" type="number" min="0" value="60" required></label>
+      <label>TPM上限<input name="tpm" type="number" min="0" value="250000" required></label>
+      <label>警告%<input name="warn_pct" type="number" min="1" max="100" value="80" required></label>
+      <label>保持日数<input name="usage_cache_days" type="number" min="1" max="30" value="7" required></label>
+      <button type="submit" class="primary">設定を保存</button>
+    </form>
+    <div id="save-msg" style="margin-top:8px;"></div>
+  </section>
+
+  <section class="card">
+    <h2>直近イベント（最新30件）</h2>
+    <table>
+      <thead><tr><th>時刻 (UTC)</th><th>モデル</th><th>ステージ</th><th class="num">Tokens</th><th class="num">ms</th><th>状態</th></tr></thead>
+      <tbody id="recent-body"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtNum = (n) => Number(n || 0).toLocaleString("ja-JP");
+
+function setBar(el, pct, warnPct = 80) {
+  const p = Math.max(0, Math.min(100, Number(pct || 0)));
+  el.style.width = p + "%";
+  el.className = "bar-fill" + (p >= 95 ? " bad" : p >= warnPct ? " warn" : "");
+}
+
+function renderChart(daily) {
+  const wrap = $("#chart-wrap");
+  if (!daily || !daily.length) { wrap.innerHTML = `<div class="sub">データがありません</div>`; return; }
+  const W = 700, H = 200, padL = 54, padR = 14, padT = 12, padB = 28;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const totals = daily.map((d) => d.prompt_tokens + d.output_tokens + d.thought_tokens + d.cached_tokens);
+  const maxVal = Math.max(1, ...totals);
+  const slotW = plotW / daily.length;
+  const barW = Math.max(14, Math.min(48, slotW * 0.56));
+  const bars = daily.map((d, i) => {
+    const x = padL + i * slotW + (slotW - barW) / 2;
+    const segs = [
+      ["var(--c-prompt)", d.prompt_tokens],
+      ["var(--c-output)", d.output_tokens],
+      ["var(--c-thought)", d.thought_tokens],
+      ["var(--c-cached)", d.cached_tokens],
+    ];
+    let y = padT + plotH;
+    const rects = segs.map(([color, val]) => {
+      if (!val) return "";
+      const h = (val / maxVal) * plotH;
+      y -= h;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${color}"><title>${esc(d.date)}: ${fmtNum(val)}</title></rect>`;
+    }).join("");
+    const label = `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(d.date.slice(5))}</text>`;
+    return rects + label;
+  }).join("");
+  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="日別トークン推移">
+    <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--line)" />
+    <text x="${padL - 6}" y="${padT + 10}" text-anchor="end" font-size="11" fill="var(--muted)">${fmtNum(maxVal)}</text>
+    <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" font-size="11" fill="var(--muted)">0</text>
+    ${bars}
+  </svg>`;
+}
+
+async function load() {
+  const prov = $("#prov-filter").value;
+  const days = $("#days-filter").value;
+  const q = new URLSearchParams({ days });
+  if (prov) q.set("provider", prov);
+  const res = await fetch("/api/usage/llm?" + q.toString());
+  const data = await res.json();
+  const s = data.summary || {};
+  const a = data.analytics || {};
+  const t = s.totals || {};
+  const lim = t.limit || {};
+
+  const sel = $("#prov-filter");
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">すべてのプロバイダ</option>` + (s.providers || []).map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+  sel.value = cur;
+
+  $("#kpi-rpd").textContent = `${fmtNum(t.requests)} / ${fmtNum(lim.rpd)}`;
+  setBar($("#bar-rpd"), t.rpd_pct, lim.warn_pct);
+  const hrs = Math.floor((s.next_reset_sec || 0) / 3600);
+  const mins = Math.floor(((s.next_reset_sec || 0) % 3600) / 60);
+  $("#sub-reset").textContent = `リセットまで約 ${hrs}時間 ${mins}分 (${s.reset_tz || "PT"})`;
+
+  $("#kpi-rpm").textContent = `${fmtNum(t.rpm)} / ${fmtNum(lim.rpm)} RPM`;
+  setBar($("#bar-tpm"), t.tpm_pct, lim.warn_pct);
+  $("#sub-tpm").textContent = `TPM: ${fmtNum(t.tpm)} / ${fmtNum(lim.tpm)}`;
+
+  $("#kpi-tokens").textContent = fmtNum(t.total_tokens);
+  $("#sub-429").textContent = `429制限: ${fmtNum(t.rate_limited)} / エラー: ${fmtNum(t.errors)}`;
+
+  renderChart(a.daily || []);
+
+  $("#stage-body").innerHTML = (a.by_stage || []).map((r) =>
+    `<tr><td>${esc(r.stage)}</td><td class="num">${fmtNum(r.requests)}</td><td class="num">${fmtNum(r.total_tokens)}</td><td class="num">${fmtNum(r.avg_ms)}</td></tr>`
+  ).join("") || `<tr><td colspan="4" class="sub">記録なし</td></tr>`;
+
+  $("#model-body").innerHTML = (a.by_model || []).map((r) =>
+    `<tr><td>${esc(r.provider)} / ${esc(r.model)}</td><td class="num">${fmtNum(r.requests)}</td><td class="num">${fmtNum(r.total_tokens)}</td><td class="num">${fmtNum(r.rate_limited)}</td></tr>`
+  ).join("") || `<tr><td colspan="4" class="sub">記録なし</td></tr>`;
+
+  $("#recent-body").innerHTML = (a.recent || []).map((r) => {
+    const cls = r.status === "ok" ? "ok" : r.status === "rate_limited" ? "rate_limited" : "error";
+    return `<tr><td>${esc((r.created_at || "").replace("T", " ").replace("Z", ""))}</td><td>${esc(r.model)}</td><td>${esc(r.stage)}</td><td class="num">${fmtNum(r.total_tokens)}</td><td class="num">${fmtNum(r.elapsed_ms)}</td><td><span class="pill ${cls}">${esc(r.status)}</span></td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="sub">記録なし</td></tr>`;
+}
+
+function downloadExport(fmt) {
+  const q = new URLSearchParams({ days: $("#days-filter").value, format: fmt });
+  if ($("#prov-filter").value) q.set("provider", $("#prov-filter").value);
+  window.location.href = "/api/usage/llm/export?" + q.toString();
+}
+
+$("#prov-filter").addEventListener("change", load);
+$("#days-filter").addEventListener("change", load);
+$("#refresh-btn").addEventListener("click", load);
+$("#export-csv").addEventListener("click", () => downloadExport("csv"));
+$("#export-json").addEventListener("click", () => downloadExport("json"));
+$("#limits-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = Object.fromEntries(f.entries());
+  const r = await fetch("/api/usage/llm/limits", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-EsAgent": "1" },
+    body: JSON.stringify(body),
+  });
+  const d = await r.json();
+  $("#save-msg").textContent = r.ok ? `保存しました（${d.provider} / ${d.model}）` : `エラー: ${d.error || r.statusText}`;
+  if (r.ok) load();
+});
+
+load();
+</script>
+</body>
+</html>
