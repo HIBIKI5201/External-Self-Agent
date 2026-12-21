@@ -398,7 +398,35 @@ def _v7_resource_locks(con):
     con.execute("CREATE INDEX IF NOT EXISTS resource_locks_owner ON resource_locks(owner_id)")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks]
+def _v8_llm_usage_events(con):
+    # Provider-agnostic LLM token & rate-limit cache (USG-1, 7-day rolling window).
+    # Scratch state (conversation_jobs.SCRATCH_TABLES): purged by usage_cache_days.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS llm_usage_events("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "created_at TEXT NOT NULL, "
+        "pt_date TEXT NOT NULL, "
+        "jst_date TEXT NOT NULL, "
+        "request_id TEXT NOT NULL DEFAULT '', "
+        "provider TEXT NOT NULL, "
+        "model TEXT NOT NULL, "
+        "stage TEXT NOT NULL DEFAULT 'other', "
+        "kind TEXT NOT NULL DEFAULT 'text', "
+        "prompt_tokens INTEGER NOT NULL DEFAULT 0, "
+        "output_tokens INTEGER NOT NULL DEFAULT 0, "
+        "thought_tokens INTEGER NOT NULL DEFAULT 0, "
+        "cached_tokens INTEGER NOT NULL DEFAULT 0, "
+        "total_tokens INTEGER NOT NULL DEFAULT 0, "
+        "elapsed_ms INTEGER NOT NULL DEFAULT 0, "
+        "status TEXT NOT NULL DEFAULT 'ok', "
+        "error_detail TEXT NOT NULL DEFAULT '')"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS llm_usage_events_created ON llm_usage_events(created_at)")
+    con.execute("CREATE INDEX IF NOT EXISTS llm_usage_events_provider_model_pt ON llm_usage_events(provider, model, pt_date)")
+    con.execute("CREATE INDEX IF NOT EXISTS llm_usage_events_request ON llm_usage_events(request_id)")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 
