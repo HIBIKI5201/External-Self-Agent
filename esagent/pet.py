@@ -189,6 +189,26 @@ def start_label(pomo):
     return f"集中を始める（{max(1, round(secs / 60))}分）"
 
 
+def perch_timer_text(pomo):
+    """Compact mm:ss label for the perch mini-pedestal while a focus/break timer runs (PET-3)."""
+    if not pomo or pomo.get("mode", "idle") == "idle":
+        return ""
+    secs = max(0, int(pomo.get("remaining", 0) or 0))
+    mm, ss = divmod(secs, 60)
+    tag = "集中" if pomo.get("mode") == "focus" else "休憩"
+    pause = " ⏸" if pomo.get("paused") else ""
+    return f"{tag} {mm:02d}:{ss:02d}{pause}"
+
+
+def quick_actions_for(pomo):
+    """Hover quick action buttons (label, action_id) based on current timer state (PET-3)."""
+    mode = (pomo or {}).get("mode", "idle")
+    if mode == "idle":
+        return [("▶ 集中", "start"), ("💬", "chat"), ("♪", "bgm")]
+    toggle_label = "▶" if pomo.get("paused") else "⏸"
+    return [(toggle_label, "toggle"), ("⏹", "reset"), ("💬", "chat"), ("♪", "bgm")]
+
+
 class Pet:
     _snooze_until = 0  # 「30分かくれる」: hidden until this time, whatever the chat window does (#251)
 
@@ -562,6 +582,61 @@ class Pet:
         # The visibility tick brings the cat back once the time is up and the chat window is not shown.
         self._snooze_until = time.time() + minutes * 60
         self._apply_visibility()
+
+    def _run_quick_action(self, action_id):
+        if action_id == "start":
+            self._start()
+        elif action_id == "toggle":
+            self._safe(lambda: api("/api/pomo", {"action": "toggle"}))
+        elif action_id == "reset":
+            self._safe(lambda: api("/api/pomo", {"action": "reset"}))
+        elif action_id == "chat":
+            self._open_chat()
+        elif action_id == "bgm":
+            self._bgm_toggle()
+
+    def _show_quick_bar(self):
+        """Display a dark-glass hover quick action bar below/above the cat (PET-3)."""
+        self._hide_quick_bar()
+        bar = tk.Toplevel(self.root)
+        bar.overrideredirect(True)
+        bar.attributes("-topmost", True)
+        try:
+            bar.attributes("-alpha", BUBBLE_ALPHA)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(bar, bg=BUBBLE_BG, highlightbackground=BUBBLE_BORDER, highlightthickness=1)
+        frame.pack()
+        perch = perch_timer_text(self.pomo)
+        if perch:
+            tk.Label(frame, text=perch, bg=BUBBLE_BG, fg=RIM_COLOR, font=("Segoe UI", 8, "bold"), padx=5).pack(side="left")
+        for label, act in quick_actions_for(self.pomo):
+            tk.Button(
+                frame, text=label, font=("Yu Gothic UI", 8), relief="flat",
+                bg=BUBBLE_BTN_BG, fg=BUBBLE_BTN_FG, activebackground=BUBBLE_BTN_ACTIVE,
+                padx=5, pady=1, command=lambda a=act: (self._hide_quick_bar(), self._run_quick_action(a)),
+            ).pack(side="left", padx=1, pady=2)
+        bar.update_idletasks()
+        bw, bh = bar.winfo_width(), bar.winfo_height()
+        w = getattr(self, "w", 0)
+        h = getattr(self, "h", 0)
+        l, t, r, b = work_area(x=self.root.winfo_x() + w // 2, y=self.root.winfo_y() + h // 2)
+        x = min(max(l, self.root.winfo_x() + w // 2 - bw // 2), r - bw)
+        y = self.root.winfo_y() + h + 2
+        if y + bh > b:
+            y = max(t, self.root.winfo_y() - bh - 2)
+        bar.geometry(f"+{x}+{y}")
+        ensure_topmost(bar.winfo_id())
+        self._quick_bar = bar
+
+    def _hide_quick_bar(self):
+        bar = getattr(self, "_quick_bar", None)
+        if bar:
+            try:
+                bar.destroy()
+            except Exception:
+                pass
+            self._quick_bar = None
 
     def _menu(self, event):
         m = tk.Menu(self.root, tearoff=0, font=("Yu Gothic UI", 10))
