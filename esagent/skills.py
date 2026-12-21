@@ -534,7 +534,17 @@ def _run(text, cfg, message_id=None, timing=None):
         return {"reply": reply, "events": [], "handoffs": [], "intent": "skill"}
 
     if skill.get("action"):
-        if skill["action"] == "usage":
+        if skill["action"] == "deep":
+            import agent_loop
+            with conversation_state.running("深い調査を実行中"):
+                timing["started_at"] = db.now()
+                try:
+                    res = agent_loop.run(cfg, args.strip())
+                    reply, handoffs = res["reply"], []
+                except llm.LLMError:
+                    db.set_message_status(message_id, "pending")
+                    return {"reply": "", "events": [], "handoffs": [], "pending": True, "note": brain.PENDING_NOTE}
+        elif skill["action"] == "usage":
             import llm_usage
             prov = args.strip() or None
             reply = llm_usage.describe(cfg, provider=prov)
