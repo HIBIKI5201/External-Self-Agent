@@ -87,4 +87,29 @@ assert.equal(layout.togglePopover('#status-pill-btn', '#status-popover', false, 
 assert.equal(popEl.hidden, true);
 assert.equal(popBtn.attrs['aria-expanded'], 'false');
 
+// 3. UI-3 responsive breakpoints, drawer, drag-resize width clamp, and /usage rail link.
+assert.equal(layout.layoutMode(1280), 'wide');
+assert.equal(layout.layoutMode(1099), 'medium');
+assert.equal(layout.layoutMode(760), 'medium');
+assert.equal(layout.layoutMode(759), 'narrow');
+assert.equal(layout.clampInspectorWidth(100), layout.MIN_WIDTH);
+assert.equal(layout.clampInspectorWidth(900), layout.MAX_WIDTH);
+assert.equal(layout.clampInspectorWidth(420), 420);
+
+const props = {};
+const rootDoc = {
+  documentElement: { style: { setProperty: (k, v) => { props[k] = v; } } },
+  body: { classList: { toggle: (c, on) => { props[c] = on; } } },
+  querySelector: (s) => (s === '#drawer-backdrop' ? { hidden: true } : null),
+};
+assert.equal(layout.applyInspectorWidth(440, rootDoc, storage), 440);
+assert.equal(props['--inspector-w'], '440px');
+assert.equal(layout.readWidth(storage), 440);
+assert.equal(layout.setDrawerOpen(true, rootDoc), true);
+assert.equal(props['drawer-open'], true);
+assert.match(html, /@container inspector \(max-width: 320px\)/);
+assert.match(html, /id="inspector-resizer"/);
+assert.match(html, /id="mobile-tabs"/);
+assert.match(html, /id="rail-usage" href="\/usage"/);
+
 console.log('layout shell tests passed');
