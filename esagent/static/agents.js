@@ -104,13 +104,65 @@
     fetchOnce();
   }
 
+  // Pure: HTML for live resource locks ({resource, scope, project, holder, waiting_count}).
+  function renderResources(list) {
+    const items = Array.isArray(list) ? list : [];
+    if (!items.length) return "";
+    return items.map((r) => {
+      const h = r.holder || {};
+      const holder = h.agent_name || h.owner_id || "（待機中のみ）";
+      const rem = typeof h.remaining_sec === "number" ? ` ・ 残り${Math.ceil(h.remaining_sec / 60)}分` : "";
+      const wait = r.waiting_count ? ` ・ 待機 ${r.waiting_count}件` : "";
+      return `<div class="agent">
+        <div class="t">🔒 ${escA(r.resource)} <span class="st">${escA(r.scope === "global" ? "全体" : r.project || "project")}</span></div>
+        <div class="m">保持: ${escA(holder)}${rem}${wait}</div>
+        <div class="row"><button class="ghost" data-resource-release="${escA(r.resource)}" data-resource-scope="${escA(r.scope || "project")}" data-resource-project="${escA(r.project || "")}">強制解放</button></div>
+      </div>`;
+    }).join("");
+  }
+
+  let resPainted = "";
+  async function fetchResources() {
+    const box = document.getElementById("resources");
+    const head = document.getElementById("resources-head");
+    if (!box) return;
+    try {
+      const r = await fetch("/api/resources");
+      if (!r.ok) return;
+      const data = await r.json();
+      const html = renderResources(data.resources || []);
+      if (html === resPainted) return;
+      box.innerHTML = html;
+      resPainted = html;
+      box.hidden = !html;
+      if (head) head.hidden = !html;
+    } catch (e) { /* server down */ }
+  }
+
+  async function releaseResource(resource, scope, project) {
+    if (!confirm(`リソースロック「${resource}」を強制解放しますか？`)) return;
+    try {
+      const r = await fetch("/api/resources/release", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-EsAgent": "1" },
+        body: JSON.stringify({ resource, scope, project }),
+      });
+      if (!r.ok) return tell(`リソースロックを解放できませんでした (HTTP ${r.status})`);
+      fetchResources();
+    } catch (e) {
+      tell("E.S. Agent のサーバーに接続できず、ロックを解放できませんでした。");
+    }
+  }
+
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("click", (e) => {
       const b = e.target.closest && e.target.closest("[data-agent-release]");
       if (b) release(b.dataset.agentRelease);
+      const rb = e.target.closest && e.target.closest("[data-resource-release]");
+      if (rb) releaseResource(rb.dataset.resourceRelease, rb.dataset.resourceScope, rb.dataset.resourceProject);
     });
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
-    else start();
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { start(); fetchResources(); });
+    else { start(); fetchResources(); }
   }
-  if (typeof window !== "undefined") window.EsAgents = { renderAgents, elapsed };
+  if (typeof window !== "undefined") window.EsAgents = { renderAgents, renderResources, elapsed };
 })();

@@ -366,6 +366,7 @@ GET = _table({
     "/api/admin/config": Route(lambda q: {"fields": admin.config(CFG), "file": db.CONFIG_PATH}),
     "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
     "/api/agents": Route(_agents),
+    "/api/resources": Route(lambda q: {"resources": agent_hub.list_resources(project=(q.get("project") or None))}),
     "/oauth/callback": Route(_oauth_callback),
     # the browser asks on every page load; there is no icon (#209)
     "/favicon.ico": Route(lambda q: Raw(204, b"", "application/json; charset=utf-8")),
@@ -757,6 +758,12 @@ POST = _table({
     "/api/bgm": Route(_bgm),
     "/api/admin/project": Route(_project_folder_changed, syncs=True),
     r"/api/agents/([A-Za-z0-9_.-]{1,80})/release": Route(_agent_release),
+    "/api/resources/release": Route(lambda body: agent_hub.release_resource(
+        str((body or {}).get("resource") or ""),
+        scope=str((body or {}).get("scope") or "project"),
+        project=str((body or {}).get("project") or ""),
+        force=True,
+    )),
     "/api/admin/project/draft": Route(_project_draft, syncs=True),
     "/api/admin/config": Route(_admin_config, syncs=True),
     "/api/mode": Route(_mode),
