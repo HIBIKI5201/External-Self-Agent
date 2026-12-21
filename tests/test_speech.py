@@ -454,6 +454,56 @@ class SpeechTest(unittest.TestCase):
         expected = (speech.NO_WINDOW | speech.NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
         self.assertEqual(captured["creationflags"], expected)
 
+    def test_vad_short_word_rescue_and_ambient_noise(self):
+        vad = speech.EnergyVad(silence_ms=300, min_speech_ms=250, max_speech_ms=5000, pre_roll_ms=300)
+        vad.floor = -40.0  # established -40 dBFS ambient room noise floor
+        ambient = _make_frame(328)  # ~-40 dBFS
+        short_es = _make_frame(3200)  # ~-20 dBFS
+        for _ in range(10):
+            vad.feed(ambient)
+        self.assertLessEqual(vad.floor, -32.0)
+        started = False
+        for _ in range(5):
+            ev, _ = vad.feed(short_es)
+            if ev == "start":
+                started = True
+        self.assertTrue(started)
+        ended_pcm = None
+        for _ in range(10):
+            ev, pcm = vad.feed(ambient)
+            if ev == "end":
+                ended_pcm = pcm
+                break
+        self.assertIsNotNone(ended_pcm)
+
+    def test_normalize_pcm_amplifies_quiet_without_clipping_and_keeps_silence(self):
+        silence = _make_frame(0)
+        self.assertEqual(speech.normalize_pcm(silence), silence)
+        quiet = _make_frame(600)
+        normed = speech.normalize_pcm(quiet)
+        samples = struct.unpack(f"<{speech.FRAME_SAMPLES}h", normed)
+        peak = max(abs(s) for s in samples)
+        self.assertGreater(peak, 3000)
+        self.assertLessEqual(peak, 32767)
+        loud = _make_frame(16000)
+        self.assertEqual(speech.normalize_pcm(loud), loud)
+
+    def test_two_stage_wake_and_oneshot_and_wake_wav_cue(self):
+        for ok in ("イーエス", "えっす", "エース", "ねえです", "おいイエス", "ねえ明日"):
+            self.assertTrue(speech.is_wake_call(ok), ok)
+        for ng in ("です", "明日", "イエス", "ESの提出", "エスプレッソ"):
+            self.assertFalse(speech.is_wake_call(ng), ng)
+        self.assertEqual(speech.split_wake_oneshot("Es、今日の予定は？"), "今日の予定は？")
+        self.assertEqual(speech.split_wake_oneshot("ねえです、タスク教えて"), "タスク教えて")
+        self.assertEqual(speech.split_wake_oneshot("エスプレッソ飲みたい"), "")
+        played = []
+        with unittest.mock.patch.object(speech, "_wav_player", lambda p: played.append(p)):
+            path, phrase = speech.play_wake_cue({"listen_wake_mask_ms": 400})
+        self.assertEqual(len(played), 1)
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(speech.is_echo(phrase, speech._recent_wake_echoes()))
+        self.assertGreater(speech._input_mask_until, time.time())
+
 
 def _run_case(method_name):
     case = SpeechTest(method_name)
@@ -514,6 +564,18 @@ def test_alive_returns_fast_on_closed_port():
 
 def test_launch_engine_uses_normal_priority_on_windows():
     _run_case("test_launch_engine_uses_normal_priority_on_windows")
+
+
+def test_vad_short_word_rescue_and_ambient_noise():
+    _run_case("test_vad_short_word_rescue_and_ambient_noise")
+
+
+def test_normalize_pcm_amplifies_quiet_without_clipping_and_keeps_silence():
+    _run_case("test_normalize_pcm_amplifies_quiet_without_clipping_and_keeps_silence")
+
+
+def test_two_stage_wake_and_oneshot_and_wake_wav_cue():
+    _run_case("test_two_stage_wake_and_oneshot_and_wake_wav_cue")
 
 
 if __name__ == "__main__":

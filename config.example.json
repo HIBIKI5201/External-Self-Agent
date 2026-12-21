@@ -108,11 +108,17 @@
   "listen_merge_ms": 15000,
   "listen_wake_delay_ms": 1500,
   "listen_wake_idle_ms": 60000,
+  "listen_wake_mask_ms": 400,
+  "listen_sleep_cue": true,
+  "listen_vad_margin_db": 8.5,
+  "listen_vad_min_db": -55.0,
+  "listen_vad_floor_max_db": -32.0,
   "listen_min_confidence": 0.5,
   "listen_corrections": {"Warframe": ["ウォーフレーム", "四フレーム", "五フレーム"]},
   "whisper_url": "http://127.0.0.1:8178",
   "whisper_server_path": "",
   "whisper_model_path": "",
   "whisper_use_gpu": true,
-  "whisper_idle_minutes": 15
+  "whisper_idle_minutes": 15,
+  "whisper_prompt": "Es（エス）への呼びかけ。ねえEs、おいEs、エス。日本語の日常会話・開発作業のメモ。"
 }

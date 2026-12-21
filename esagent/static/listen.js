@@ -113,16 +113,50 @@
     };
   }
 
-  // Wake word (#338): only a standalone call to Es ("Es", "エス", "ねえEs", "おいエス" etc.)
-  // activates conversation mode after a short delay, so ordinary words ("ESの提出", "エスプレッソ",
-  // "Sサイズ", "ですね") never trigger a false wake.
-  const WAKE_RE = /^(?:(?:ねえ|ねぇ|ねー|おい|ちょっと|あの|ねえねえ|ねぇねぇ|もしもし))?(?:es|えす|エス|s)(?:さん|ちゃん)?$/;
+  // Wake word (#338, MIC-2): 2-stage matching (strict alone, tolerant after callout prefix)
+  // + one-shot separation ('Es、今日の予定は？') + maxAlternatives rescue.
+  const WAKE_PREFIX = "(?:ねえねえ|ねぇねぇ|ねえ|ねぇ|ねー|おい|ちょっと|あの|もしもし|なあ|なぁ)";
+  const WAKE_CORE_STRICT = "(?:es|えす|エス|s|いーえす|イーエス|えっす|エッス|えーす|エース)";
+  const WAKE_CORE_CALLED = "(?:es|えす|エス|s|いーえす|イーエス|えっす|エッス|えーす|エース|です|デス|いえす|イエス|いぇす|イェス|あす|明日|あした|やす|ヤス)";
+  const WAKE_RE = new RegExp(`^(?:${WAKE_PREFIX})?${WAKE_CORE_STRICT}(?:さん|ちゃん)?$`);
+  const WAKE_CALLED_RE = new RegExp(`^${WAKE_PREFIX}${WAKE_CORE_CALLED}(?:さん|ちゃん)?$`);
+  const WAKE_ONESHOT_RE = new RegExp(
+    `^\\s*(?:(?:${WAKE_PREFIX}\\s*)?${WAKE_CORE_STRICT}|${WAKE_PREFIX}\\s*${WAKE_CORE_CALLED})(?:さん|ちゃん)?[\\s、,，。．!！?？:：]+(.+?)\\s*$`,
+    "i"
+  );
+  const wakeNorm = (s) => String(s || "").normalize("NFKC").toLowerCase()
+    .replace(/[\s、。，．,.!！?？・「」『』（）()…〜~"'“”]/g, "");
   function isWakeCall(text) {
-    const n = norm(text);
-    return !!n && WAKE_RE.test(n);
+    const n = wakeNorm(text);
+    return !!n && (WAKE_RE.test(n) || WAKE_CALLED_RE.test(n));
+  }
+  function splitWakeOneshot(text) {
+    const s = String(text || "").trim();
+    const m = WAKE_ONESHOT_RE.exec(s);
+    return m ? m[1].trim() : "";
+  }
+  function pickWakeCandidate(results, from) {
+    // Inspect up to 3 alternatives per result segment to rescue 'Es'/'エス'/'S' when alt 0 misheard it.
+    const segs = [];
+    for (let i = from; i < results.length; i++) segs.push(results[i]);
+    if (!segs.length) return { text: "", oneshot: "", wake: false };
+    const primary = segs.map((s) => s[0]?.transcript || "").join("").trim();
+    const primaryOneshot = splitWakeOneshot(primary);
+    if (primaryOneshot) return { text: primary, oneshot: primaryOneshot, wake: true };
+    if (isWakeCall(primary)) return { text: primary, oneshot: "", wake: true };
+    const last = segs[segs.length - 1];
+    const altCount = Math.min(3, last.length || 0);
+    for (let a = 1; a < altCount; a++) {
+      const alt = String(last[a]?.transcript || "").trim();
+      if (!alt) continue;
+      const os = splitWakeOneshot(alt);
+      if (os) return { text: alt, oneshot: os, wake: true };
+      if (isWakeCall(alt)) return { text: alt, oneshot: "", wake: true };
+    }
+    return { text: primary, oneshot: "", wake: false };
   }
 
-  if (typeof module !== "undefined") { module.exports = { isEcho, words, norm, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall }; return; }
+  if (typeof module !== "undefined") { module.exports = { isEcho, words, norm, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall, splitWakeOneshot, pickWakeCandidate }; return; }
 
   // ---- the page -----------------------------------------------------------------------
   const $ = (s) => document.querySelector(s);
@@ -193,8 +227,27 @@
     idleTimer = setTimeout(() => {
       if (!on || turn !== epoch || mode !== "active" || !wakePref || heard || timer) return;
       mode = "wake";
+      playCue("/static/audio/sleep.wav");
       show("「Es」待機中…");
     }, ms);
+  }
+
+  const WAKE_CUES = [
+    ["/static/audio/wake_1.wav", "なあに？"],
+    ["/static/audio/wake_2.wav", "ん？"],
+    ["/static/audio/wake_3.wav", "呼んだ？"],
+  ];
+  let inputMaskUntil = 0;
+  const wakeEchoes = [];
+  function playCue(url) {
+    try {
+      if (typeof Audio !== "undefined") { const a = new Audio(url); a.play?.().catch?.(() => {}); return true; }
+    } catch {}
+    return false;
+  }
+  function recentWakeEchoes() {
+    const cutoff = Date.now() - 6000;
+    return wakeEchoes.filter((x) => x.at >= cutoff).map((x) => x.text);
   }
 
   function cancelWakePending(reason = "") {
@@ -211,12 +264,15 @@
     if (!on || turn !== epoch || mode !== "wake") return;
     if (!isWakeCall(text)) return show("「Es」待機中…");
     if (unsure(said)) return show("「Es」待機中…");
-    if (isEcho(text, await esLines())) return;
+    if (isEcho(text, [...(await esLines()), ...recentWakeEchoes()])) return;
     if (!on || turn !== epoch || mode !== "wake") return;
     mode = "active";
     barged = false;
+    const [cueUrl, cueText] = WAKE_CUES[Math.floor(Math.random() * WAKE_CUES.length)];
+    if (playCue(cueUrl)) inputMaskUntil = Date.now() + 400;
+    wakeEchoes.push({ at: Date.now(), text: cueText });
     note("wake", "es");
-    window.Es?.say?.("なあに？", { ms: 2500 });
+    window.Es?.say?.(cueText, { ms: 2500 });
     show("聞いています…");
     resetIdle();
   }
@@ -363,14 +419,19 @@
     r.lang = "ja-JP";
     r.continuous = true;
     r.interimResults = true;
+    r.maxAlternatives = 3;
     r.onresult = (e) => {
       if (!current()) return;
+      if (Date.now() < inputMaskUntil) return;
       fails = 0;
       lastHeard = lastSign = Date.now();
+      const wakeCand = mode === "wake" ? pickWakeCandidate(e.results, done) : null;
       const w = words(e.results, done);
       dlog("result", { final: !!w.final, chars: (w.final + w.interim).length });
+      let sawFinal = false;
       for (let i = done; i < e.results.length; i++) {
         if (!e.results[i].isFinal) continue;
+        sawFinal = true;
         parts.push([e.results[i][0].transcript, e.results[i][0].confidence]);
         done = i + 1;
       }
@@ -379,13 +440,24 @@
       if (!now) return;
       if (mode === "wake") {
         clearTimeout(wakeClear);
-        if (isWakeCall(now)) {
+        if (wakeCand?.oneshot && sawFinal) {
+          cancelWakePending();
+          mode = "active";
+          barged = false;
+          heard = wakeCand.oneshot;
+          parts = [];
+          note("wake", "oneshot");
+          finish();
+          return;
+        }
+        if (wakeCand?.wake && !wakeCand.oneshot) {
+          if (wakeCand.text && wakeCand.text !== now) heard = wakeCand.text;
           if (!wakeTimer) {
             const delay = Math.max(300, Number(timing.wake_delay) || 1500);
             show("「Es」を検知… ", `${(delay / 1000).toFixed(1)} 秒後に会話モードにします（別の言葉が続くとキャンセル）`);
             wakeTimer = setTimeout(() => confirmWake(turn), delay);
           }
-        } else {
+        } else if (!wakeCand?.oneshot) {
           // Another word followed "Es" or unrelated speech was heard: cancel pending wake to avoid false trigger.
           cancelWakePending("別の言葉が続いたためキャンセル");
           wakeClear = setTimeout(() => {

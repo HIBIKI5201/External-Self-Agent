@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import queue
+import random
 import re
 import socket
 import struct
@@ -73,10 +74,25 @@ _HALLUCINATIONS = {
 _BRACKET_NOISE = re.compile(r"^\s*[\[\(（【♪♫].*[\]\)）】♪♫]\s*$")
 
 _NORM_DROP = re.compile(r"[\s、。，．,.!！?？・「」『』（）()…ー〜~\"'“”]")
-_WAKE_RE = re.compile(
-    r"^(?:(?:ねえ|ねぇ|ねー|おい|ちょっと|あの|ねえねえ|ねぇねぇ|もしもし))?"
-    r"(?:es|えす|エス|s)(?:さん|ちゃん)?$"
+_WAKE_DROP = re.compile(r"[\s、。，．,.!！?？・「」『』（）()…〜~\"'“”]")
+_WAKE_PREFIX = r"(?:ねえねえ|ねぇねぇ|ねえ|ねぇ|ねー|おい|ちょっと|あの|もしもし|なあ|なぁ)"
+_WAKE_CORE_STRICT = r"(?:es|えす|エス|s|いーえす|イーエス|えっす|エッス|えーす|エース)"
+_WAKE_CORE_CALLED = r"(?:es|えす|エス|s|いーえす|イーエス|えっす|エッス|えーす|エース|です|デス|いえす|イエス|いぇす|イェス|あす|明日|あした|やす|ヤス)"
+_WAKE_RE = re.compile(rf"^(?:{_WAKE_PREFIX})?{_WAKE_CORE_STRICT}(?:さん|ちゃん)?$")
+_WAKE_CALLED_RE = re.compile(rf"^{_WAKE_PREFIX}{_WAKE_CORE_CALLED}(?:さん|ちゃん)?$")
+_WAKE_ONESHOT_RE = re.compile(
+    rf"^\s*(?:(?:{_WAKE_PREFIX}\s*)?{_WAKE_CORE_STRICT}|{_WAKE_PREFIX}\s*{_WAKE_CORE_CALLED})"
+    r"(?:さん|ちゃん)?[\s、,，。．!！?？:：]+(.+?)\s*$",
+    re.IGNORECASE,
 )
+DEFAULT_WHISPER_PROMPT = "Es（エス）への呼びかけ。ねえEs、おいEs、エス。日本語の日常会話・開発作業のメモ。"
+AUDIO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "audio")
+WAKE_CUES = (
+    ("wake_1.wav", "なあに？"),
+    ("wake_2.wav", "ん？"),
+    ("wake_3.wav", "呼んだ？"),
+)
+SLEEP_CUE_FILE = "sleep.wav"
 _ES_CALLED = re.compile(
     r"(^|[^A-Za-z0-9Ａ-Ｚａ-ｚ０-９])(おい|ねえ|ねぇ|ねー)\s*[SＳ](?![A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"
 )
@@ -121,10 +137,24 @@ def is_echo(heard, es_lines):
     return False
 
 
+def _wake_norm(text):
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return _WAKE_DROP.sub("", s)
+
+
 def is_wake_call(text):
-    """Standalone call to Es ('Es', 'エス', 'ねえEs', etc.); rejects 'ESの提出', 'エスプレッソ'."""
-    n = norm(text)
-    return bool(n) and bool(_WAKE_RE.match(n))
+    """2-stage standalone wake check: strict alone, tolerant after callout prefix ('ねえです', 'おいイエス')."""
+    n = _wake_norm(text)
+    return bool(n) and bool(_WAKE_RE.match(n) or _WAKE_CALLED_RE.match(n))
+
+
+def split_wake_oneshot(text):
+    """If text starts with a wake call + separator + body ('Es、今日の予定は？'), return body else ''."""
+    s = str(text or "").strip()
+    m = _WAKE_ONESHOT_RE.match(s)
+    if not m:
+        return ""
+    return m.group(1).strip()
 
 
 def is_hallucination(text):
@@ -155,6 +185,26 @@ def pcm_db(frame_bytes):
     return 10.0 * math.log10(mean_sq + 1e-12)
 
 
+def normalize_pcm(pcm_bytes, target_db=-3.0, max_gain_db=18.0, quiet_threshold_db=-20.0):
+    """Peak-normalize quiet 16-bit mono PCM toward target_db without clipping; silence stays silent."""
+    n = len(pcm_bytes) // 2
+    if n <= 0:
+        return pcm_bytes
+    samples = struct.unpack(f"<{n}h", pcm_bytes[:n * 2])
+    peak = max(abs(s) for s in samples)
+    if peak == 0:
+        return pcm_bytes
+    peak_db = 20.0 * math.log10(peak / 32768.0)
+    if peak_db >= quiet_threshold_db:
+        return pcm_bytes
+    gain_db = min(float(max_gain_db), float(target_db) - peak_db)
+    if gain_db <= 0.0:
+        return pcm_bytes
+    gain = 10.0 ** (gain_db / 20.0)
+    scaled = [max(-32768, min(32767, int(round(s * gain)))) for s in samples]
+    return struct.pack(f"<{n}h", *scaled)
+
+
 def pcm_to_wav(pcm_bytes, sample_rate=SAMPLE_RATE):
     """Wrap raw 16-bit mono PCM in an in-memory WAV container."""
     buf = io.BytesIO()
@@ -167,7 +217,7 @@ def pcm_to_wav(pcm_bytes, sample_rate=SAMPLE_RATE):
 
 
 class EnergyVad:
-    """Adaptive-floor energy VAD operating on 50 ms PCM frames.
+    """Adaptive-floor energy VAD operating on 50 ms PCM frames (MIC-2 tuned).
 
     Keeps a short pre-roll ring buffer so the start of 'Es' is never clipped.
     feed(frame_bytes) returns (event, payload):
@@ -176,19 +226,37 @@ class EnergyVad:
       - (None, None)     otherwise
     """
 
-    def __init__(self, silence_ms=900, min_speech_ms=250, max_speech_ms=15000, pre_roll_ms=300):
+    def __init__(
+        self,
+        silence_ms=900,
+        min_speech_ms=250,
+        max_speech_ms=15000,
+        pre_roll_ms=300,
+        margin_db=8.5,
+        min_db=-55.0,
+        floor_max_db=-32.0,
+        onset_frames=2,
+        min_loud_frames=3,
+    ):
         self.silence_frames = max(4, int(silence_ms // FRAME_MS))
         self.min_frames = max(2, int(min_speech_ms // FRAME_MS))
         self.max_frames = max(20, int(max_speech_ms // FRAME_MS))
         self.pre_roll = collections.deque(maxlen=max(1, int(pre_roll_ms // FRAME_MS)))
+        self.margin_db = float(margin_db)
+        self.min_db = float(min_db)
+        self.floor_max_db = float(floor_max_db)
+        self.onset_frames = max(1, int(onset_frames))
+        self.min_loud_frames = max(1, int(min_loud_frames))
         self.floor = -60.0
         self.loud = 0
+        self.loud_total = 0
         self.still = 0
         self.active = False
         self.chunks = []
 
     def reset(self):
         self.loud = 0
+        self.loud_total = 0
         self.still = 0
         self.active = False
         self.chunks = []
@@ -196,15 +264,16 @@ class EnergyVad:
 
     def feed(self, frame_bytes):
         db_val = pcm_db(frame_bytes)
-        speaking = db_val > self.floor + 12.0 and db_val > -55.0
+        speaking = db_val > self.floor + self.margin_db and db_val > self.min_db
         if not self.active:
-            self.floor = min(-20.0, 0.98 * self.floor + 0.02 * db_val)
+            self.floor = min(self.floor_max_db, 0.98 * self.floor + 0.02 * db_val)
             self.pre_roll.append(frame_bytes)
             if speaking:
                 self.loud += 1
-                if self.loud >= 3:
+                if self.loud >= self.onset_frames:
                     self.active = True
                     self.still = 0
+                    self.loud_total = self.loud
                     self.chunks = list(self.pre_roll)
                     return "start", None
             else:
@@ -214,12 +283,13 @@ class EnergyVad:
         self.chunks.append(frame_bytes)
         if speaking:
             self.still = 0
+            self.loud_total += 1
         else:
             self.still += 1
 
         if len(self.chunks) >= self.max_frames:
             # Too long (likely BGM or continuous noise): adapt floor and drop.
-            self.floor = min(-20.0, db_val - 3.0)
+            self.floor = min(self.floor_max_db, db_val - 3.0)
             self.reset()
             return None, None
 
@@ -227,9 +297,10 @@ class EnergyVad:
             # Trim trailing silence except 2 frames for clean word endings
             keep = max(0, len(self.chunks) - max(0, self.still - 2))
             speech_frames = keep - len(self.pre_roll)
+            loud_total = self.loud_total
             pcm = b"".join(self.chunks[:keep])
             self.reset()
-            if speech_frames >= self.min_frames and pcm:
+            if (loud_total >= self.min_loud_frames or speech_frames >= self.min_frames) and pcm:
                 return "end", pcm
         return None, None
 
@@ -469,6 +540,9 @@ _state = {
     "pending_wake": False,
     "listening": False,
 }
+_input_mask_until = 0.0
+_wake_echo_lines = collections.deque(maxlen=6)  # (timestamp, phrase)
+_wav_player = None  # overridable hook for tests
 
 
 def server_path(cfg):
@@ -782,6 +856,9 @@ def transcribe_wav(wav_bytes, cfg, timeout=30):
     add_field("language", "ja")
     add_field("response_format", "json")
     add_field("temperature", "0.0")
+    prompt = str((cfg or {}).get("whisper_prompt", DEFAULT_WHISPER_PROMPT) or "").strip()
+    if prompt:
+        add_field("prompt", prompt)
     parts.append(
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
@@ -1046,9 +1123,59 @@ def _transcribe_loop(q):
         _active_since = time.time()
 
 
+def _play_wav_async(path):
+    if _wav_player is not None:
+        _wav_player(path)
+        return True
+    if not path or not os.path.isfile(path):
+        return False
+    if os.name == "nt":
+        try:
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        except Exception as e:
+            log.debug("speech: winsound playback failed: %s", e)
+    return False
+
+
+def _recent_wake_echoes(max_age=6.0):
+    cutoff = time.time() - max_age
+    return [phrase for ts, phrase in list(_wake_echo_lines) if ts >= cutoff]
+
+
+def play_wake_cue(cfg=None):
+    """Play a pre-recorded wake WAV immediately without starting VOICEVOX, masking mic echo."""
+    global _input_mask_until
+    available = [(os.path.join(AUDIO_DIR, fn), phrase) for fn, phrase in WAKE_CUES if os.path.isfile(os.path.join(AUDIO_DIR, fn))]
+    if available:
+        path, phrase = random.choice(available)
+        _play_wav_async(path)
+    else:
+        path, phrase = "", "なあに？"
+    mask_ms = int((cfg or {}).get("listen_wake_mask_ms", 400))
+    mask_s = max(0.0, min(2.0, mask_ms / 1000.0))
+    _input_mask_until = time.time() + mask_s
+    _wake_echo_lines.append((time.time(), phrase))
+    return path, phrase
+
+
+def play_sleep_cue(cfg=None):
+    """Optionally play a short cue when returning from active to wake standby."""
+    if not (cfg or {}).get("listen_sleep_cue", True):
+        return False
+    path = os.path.join(AUDIO_DIR, SLEEP_CUE_FILE)
+    return _play_wav_async(path)
+
+
 def _loop(cfg):
     global _active_since
-    vad = EnergyVad(silence_ms=min(1000, int(cfg.get("listen_silence_ms", 1200))))
+    vad = EnergyVad(
+        silence_ms=min(1000, int(cfg.get("listen_silence_ms", 1200))),
+        margin_db=float(cfg.get("listen_vad_margin_db", 8.5)),
+        min_db=float(cfg.get("listen_vad_min_db", -55.0)),
+        floor_max_db=float(cfg.get("listen_vad_floor_max_db", -32.0)),
+    )
     wake_delay_s = max(0.3, int(cfg.get("listen_wake_delay_ms", 1500)) / 1000.0)
     wake_idle_s = max(0.0, int(cfg.get("listen_wake_idle_ms", 60000)) / 1000.0)
     idle_vram_s = max(60.0, float(cfg.get("whisper_idle_minutes", 15)) * 60.0)
@@ -1092,13 +1219,16 @@ def _loop(cfg):
                 if mode == "wake":
                     _switch_mode("active")
                     _active_since = now
+                    _, cue_text = play_wake_cue(cfg)
+                    vad.reset()
                     _set_line("聞いています…")
-                    _emit("pet_say", text="なあに？")
+                    _emit("pet_say", text=cue_text)
                     log.info("speech: wake confirmed -> active")
 
             # 2) Auto-return from active to wake after idle timeout
             if mode == "active" and return_to_wake and wake_idle_s > 0 and (now - _active_since) >= wake_idle_s:
                 _switch_mode("wake")
+                play_sleep_cue(cfg)
                 _set_line("「Es」待機中…")
                 log.info("speech: active idle -> wake")
 
@@ -1110,6 +1240,8 @@ def _loop(cfg):
             for frame in frames:
                 if _stop_evt.is_set():
                     break
+                if time.time() < _input_mask_until:
+                    continue
                 ev, pcm = vad.feed(frame)
                 if ev == "start":
                     if _get_pending():
@@ -1132,36 +1264,7 @@ def _loop(cfg):
         log.info("speech: local capture stopped")
 
 
-def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
-    """Transcribe one VAD utterance and route it through wake/echo/chat logic."""
-    mode = settings()["mode"]
-    try:
-        wav = pcm_to_wav(pcm)
-        text = transcribe_wav(wav, cfg)
-    except Exception as e:
-        _state["error"] = str(e)
-        _set_line(str(e))
-        log.warning("speech: transcribe failed: %s", e)
-        return
-
-    _state["error"] = ""
-    if not text or is_hallucination(text):
-        return
-    if is_echo(text, voice.recent_lines()):
-        log.debug("speech: dropped echo: %s", text)
-        return
-
-    _state["last_text"] = text
-    if mode == "wake":
-        if is_wake_call(text):
-            _state["pending_wake"] = True
-            _set_line(f"「Es」を検知… {wake_delay_s:.1f} 秒後に会話モードにします（別の言葉が続くとキャンセル）")
-            schedule_wake(time.time() + wake_delay_s)
-        else:
-            _set_line("「Es」待機中…")
-        return
-
-    # Active mode: barge-in stop VOICEVOX, apply corrections, dispatch to chat
+def _dispatch_active_text(text, cfg):
     voice.stop()
     fixed = fix_heard(text, voice.listen_corrections(cfg))
     _set_line(f"送信：{fixed}")
@@ -1173,3 +1276,43 @@ def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
             log.exception("speech: on_transcript failed")
     if settings()["mode"] == "active":
         _set_line("聞いています…")
+
+
+def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
+    """Transcribe one VAD utterance and route it through wake/echo/chat logic."""
+    mode = settings()["mode"]
+    try:
+        wav = pcm_to_wav(normalize_pcm(pcm))
+        text = transcribe_wav(wav, cfg)
+    except Exception as e:
+        _state["error"] = str(e)
+        _set_line(str(e))
+        log.warning("speech: transcribe failed: %s", e)
+        return
+
+    _state["error"] = ""
+    if not text or is_hallucination(text):
+        return
+    if is_echo(text, list(voice.recent_lines() or []) + _recent_wake_echoes()):
+        log.debug("speech: dropped echo: %s", text)
+        return
+
+    _state["last_text"] = text
+    if mode == "wake":
+        oneshot = split_wake_oneshot(text)
+        if oneshot:
+            _clear_pending()
+            _state["pending_wake"] = False
+            _switch_mode("active")
+            _dispatch_active_text(oneshot, cfg)
+            return
+        if is_wake_call(text):
+            _state["pending_wake"] = True
+            _set_line(f"「Es」を検知… {wake_delay_s:.1f} 秒後に会話モードにします（別の言葉が続くとキャンセル）")
+            schedule_wake(time.time() + wake_delay_s)
+        else:
+            _set_line("「Es」待機中…")
+        return
+
+    # Active mode: barge-in stop VOICEVOX, apply corrections, dispatch to chat
+    _dispatch_active_text(text, cfg)
