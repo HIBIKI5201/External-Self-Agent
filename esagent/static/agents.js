@@ -154,6 +154,41 @@
     }
   }
 
+  const TASK_STATUS = { todo: "未着手", doing: "進行中", done: "完了" };
+
+  // Pure: HTML for tasks registered via MCP ({id, title, project, status, due, source_ai}).
+  function renderMcpTasks(list) {
+    const items = Array.isArray(list) ? list : [];
+    if (!items.length) return `<div class="m" style="color:var(--muted)">MCP 経由のタスクはありません</div>`;
+    return items.map((t) => {
+      const bits = [
+        t.source_ai ? `🤖 ${escA(t.source_ai)}` : "🤖 MCP",
+        t.project ? escA(t.project) : "",
+        t.due ? `締切 ${escA(t.due)}` : "",
+        `#${escA(t.id)}`,
+      ].filter(Boolean).join(" ・ ");
+      return `<div class="agent ${escA(t.status === "doing" ? "working" : "")}">
+        <div class="t">${escA(t.title)} <span class="st">${escA(TASK_STATUS[t.status] || t.status || "未着手")}</span></div>
+        <div class="m">${bits}</div>
+      </div>`;
+    }).join("");
+  }
+
+  let mcpPainted = "";
+  async function fetchMcpTasks() {
+    const box = document.getElementById("mcp-tasks");
+    if (!box) return;
+    try {
+      const r = await fetch("/api/mcp/tasks");
+      if (!r.ok) return;
+      const data = await r.json();
+      const html = renderMcpTasks(data.tasks || []);
+      if (html === mcpPainted) return;
+      box.innerHTML = html;
+      mcpPainted = html;
+    } catch (e) { /* server down */ }
+  }
+
   if (typeof document !== "undefined" && document.addEventListener) {
     document.addEventListener("click", (e) => {
       const b = e.target.closest && e.target.closest("[data-agent-release]");
@@ -161,8 +196,12 @@
       const rb = e.target.closest && e.target.closest("[data-resource-release]");
       if (rb) releaseResource(rb.dataset.resourceRelease, rb.dataset.resourceScope, rb.dataset.resourceProject);
     });
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => { start(); fetchResources(); });
-    else { start(); fetchResources(); }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => { start(); fetchResources(); fetchMcpTasks(); });
+    } else {
+      start(); fetchResources(); fetchMcpTasks();
+    }
+    setInterval(fetchMcpTasks, 15000);
   }
-  if (typeof window !== "undefined") window.EsAgents = { renderAgents, renderResources, elapsed };
+  if (typeof window !== "undefined") window.EsAgents = { renderAgents, renderResources, renderMcpTasks, elapsed };
 })();

@@ -426,7 +426,17 @@ def _v8_llm_usage_events(con):
     con.execute("CREATE INDEX IF NOT EXISTS llm_usage_events_request ON llm_usage_events(request_id)")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events]
+def _v9_task_source(con):
+    # Track tasks created via MCP so the Integration (連携) tab can surface them distinctly.
+    have = {r["name"] for r in con.execute("PRAGMA table_info(tasks)")}
+    if "source" not in have:
+        con.execute("ALTER TABLE tasks ADD COLUMN source TEXT")
+    if "source_ai" not in have:
+        con.execute("ALTER TABLE tasks ADD COLUMN source_ai TEXT")
+    con.execute("CREATE INDEX IF NOT EXISTS tasks_source ON tasks(source, status)")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 
@@ -722,14 +732,30 @@ def done_on(day):
         return [dict(r) for r in con.execute(sql, (day,))]
 
 
-def add_task(title, project=None, due=None, notes="", status="todo", read_only=False):
+def list_mcp_tasks(include_done=False, limit=30):
+    """Tasks registered through MCP (source='mcp'), newest active first."""
+    where = ["t.source = 'mcp'"]
+    if not include_done:
+        where.append("t.status != 'done'")
+    with connect() as con:
+        sql = (
+            TASK_SELECT
+            + " WHERE " + " AND ".join(where)
+            + " ORDER BY CASE WHEN t.status = 'done' THEN 1 ELSE 0 END, t.updated_at DESC, t.id DESC LIMIT ?"
+        )
+        return [dict(r) for r in con.execute(sql, (max(1, min(100, int(limit or 30))),))]
+
+
+def add_task(title, project=None, due=None, notes="", status="todo", read_only=False, source=None, source_ai=None):
     with connect() as con:
         p = find_project(con, project)
         ts = now()
+        src = str(source).strip()[:30] if source else None
+        src_ai = str(source_ai).strip()[:30] if source_ai else None
         cur = con.execute(
-            "INSERT INTO tasks(title, project_id, status, due, notes, created_at, updated_at, read_only) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (title.strip(), p["id"] if p else None, status, valid_date(due), notes or "", ts, ts, int(read_only)))
+            "INSERT INTO tasks(title, project_id, status, due, notes, created_at, updated_at, read_only, source, source_ai) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (title.strip(), p["id"] if p else None, status, valid_date(due), notes or "", ts, ts, int(read_only), src, src_ai))
         return _task(con, cur.lastrowid)
 
 

@@ -398,6 +398,7 @@ GET = _table({
     "/api/admin/config": Route(lambda q: {"fields": admin.config(CFG), "file": db.CONFIG_PATH}),
     "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
     "/api/agents": Route(_agents),
+    "/api/mcp/tasks": Route(lambda q: {"tasks": db.list_mcp_tasks(include_done=_arg(q, "include_done", "") in ("1", "true", "yes"), limit=50)}),
     "/api/resources": Route(lambda q: {"resources": agent_hub.list_resources(project=(q.get("project") or None))}),
     "/oauth/callback": Route(_oauth_callback),
     # the browser asks on every page load; there is no icon (#209)
