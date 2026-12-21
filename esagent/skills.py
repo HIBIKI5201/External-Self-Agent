@@ -534,7 +534,12 @@ def _run(text, cfg, message_id=None, timing=None):
         return {"reply": reply, "events": [], "handoffs": [], "intent": "skill"}
 
     if skill.get("action"):
-        if skill["action"] == "next":  # uses the model, so share the chat's lock and progress
+        if skill["action"] == "usage":
+            import llm_usage
+            prov = args.strip() or None
+            reply = llm_usage.describe(cfg, provider=prov)
+            handoffs = []
+        elif skill["action"] == "next":  # uses the model, so share the chat's lock and progress
             with conversation_state.running("次にやることを考え中"):
                 timing["started_at"] = db.now()
                 try:
