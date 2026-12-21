@@ -34,6 +34,39 @@ SCALE = CFG.get("pet_scale", 3)          # cat is ~25px wide in a frame -> ~75px
 CROP = (8, 13, 40, 34)                   # the cat spans x11-36, y16-32 of each 50x50 frame
 KEY = "#ff00fe"                          # this colour is made transparent
 FX_H = 20                                # room above the cat for "z", "…", "♪"
+RIM_COLOR = "#8b7cf6"                    # 1px lavender rim outline for black cat visibility (PET-2)
+BUBBLE_BG = "#1c1c26"                    # dark-glass bubble background (PET-2)
+BUBBLE_BORDER = "#3a3650"
+BUBBLE_FG = "#f0eef8"
+BUBBLE_BTN_BG = "#2e2a45"
+BUBBLE_BTN_FG = "#d8d0ff"
+BUBBLE_BTN_ACTIVE = "#403a61"
+BUBBLE_ALPHA = 0.94
+
+
+def compute_outline_pixels(opaque: set[tuple[int, int]], width: int, height: int) -> set[tuple[int, int]]:
+    """Return 1px 4-connected rim coordinates around opaque pixels, clamped to [0, width) x [0, height)."""
+    outline: set[tuple[int, int]] = set()
+    for x, y in opaque:
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < width and 0 <= ny < height and (nx, ny) not in opaque:
+                outline.add((nx, ny))
+    return outline
+
+
+def add_rim_outline(img, color: str = RIM_COLOR) -> int:
+    """Draw a 1px rim outline around non-transparent pixels of a tk.PhotoImage in place."""
+    w, h = img.width(), img.height()
+    opaque: set[tuple[int, int]] = set()
+    for y in range(h):
+        for x in range(w):
+            if not img.transparency_get(x, y):
+                opaque.add((x, y))
+    outline = compute_outline_pixels(opaque, w, h)
+    for x, y in outline:
+        img.put(color, (x, y))
+    return len(outline)
 MARGIN_BOTTOM = 6                        # keep a small gap above the taskbar (PET-1)
 SNAP_BOTTOM_PX = 20                      # magnet-snap to the taskbar top within this distance
 _MONITOR_DEFAULTTONEAREST = 2
@@ -268,10 +301,13 @@ class Pet:
         if name not in self.cache:
             strip = tk.PhotoImage(file=os.path.join(SPRITES, f"Cat-{CAT}", f"Cat-{CAT}-{name}.png"))
             frames = []
+            rim_on = CFG.get("pet_rim_outline", True)
             for i in range(strip.width() // 50):
                 f = tk.PhotoImage()
                 f.tk.call(f, "copy", strip, "-from", i * 50 + CROP[0], CROP[1], i * 50 + CROP[2], CROP[3],
                           "-zoom", SCALE, SCALE)
+                if rim_on:
+                    add_rim_outline(f, color=RIM_COLOR)
                 frames.append(f)
             self.cache[name] = frames
         return self.cache[name]
@@ -320,17 +356,21 @@ class Pet:
         b = tk.Toplevel(self.root)
         b.overrideredirect(True)
         b.attributes("-topmost", True)
+        try:
+            b.attributes("-alpha", BUBBLE_ALPHA)
+        except tk.TclError:
+            pass
         self.bubble_key = ukey  # the question it asks, so an answer in the chat can take it down (#171)
-        frame = tk.Frame(b, bg="#fffdf8", highlightbackground="#d9d2c3", highlightthickness=1)
+        frame = tk.Frame(b, bg=BUBBLE_BG, highlightbackground=BUBBLE_BORDER, highlightthickness=1)
         frame.pack()
-        tk.Label(frame, text=text, bg="#fffdf8", fg="#2a2433", font=("Yu Gothic UI", 10), wraplength=230,
+        tk.Label(frame, text=text, bg=BUBBLE_BG, fg=BUBBLE_FG, font=("Yu Gothic UI", 10), wraplength=230,
                  justify="left", padx=10, pady=6).pack(anchor="w")
         if buttons:
-            row = tk.Frame(frame, bg="#fffdf8")
+            row = tk.Frame(frame, bg=BUBBLE_BG)
             row.pack(anchor="w", padx=8, pady=(0, 6))
             for label, fn in buttons:
-                tk.Button(row, text=label, font=("Yu Gothic UI", 9), relief="flat", bg="#ece8ff", fg="#4a3a8a",
-                          activebackground="#ddd5ff", padx=8,
+                tk.Button(row, text=label, font=("Yu Gothic UI", 9), relief="flat", bg=BUBBLE_BTN_BG, fg=BUBBLE_BTN_FG,
+                          activebackground=BUBBLE_BTN_ACTIVE, activeforeground=BUBBLE_FG, padx=8,
                           command=lambda fn=fn: (self._close_bubble(), fn and fn())).pack(side="left", padx=2)
         b.update_idletasks()
         bw, bh = b.winfo_width(), b.winfo_height()
