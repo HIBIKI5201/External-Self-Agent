@@ -205,6 +205,17 @@ def normalize_pcm(pcm_bytes, target_db=-3.0, max_gain_db=18.0, quiet_threshold_d
     return struct.pack(f"<{n}h", *scaled)
 
 
+def downsample_48k_to_16k(pcm_bytes):
+    """Downsample 48 kHz 16-bit mono PCM to 16 kHz via 3-sample box average (stdlib only, MIC-3)."""
+    n = len(pcm_bytes) // 2
+    out_n = n // 3
+    if out_n <= 0:
+        return b""
+    samples = struct.unpack(f"<{out_n * 3}h", pcm_bytes[:out_n * 6])
+    down = [(samples[i] + samples[i + 1] + samples[i + 2]) // 3 for i in range(0, out_n * 3, 3)]
+    return struct.pack(f"<{out_n}h", *down)
+
+
 def pcm_to_wav(pcm_bytes, sample_rate=SAMPLE_RATE):
     """Wrap raw 16-bit mono PCM in an in-memory WAV container."""
     buf = io.BytesIO()
@@ -406,39 +417,49 @@ class WinMMCapture:
         self._headers = []
         self._next_idx = 0
         self._closed = False
+        self._capture_rate = SAMPLE_RATE
 
     def open(self):
         self._next_idx = 0
+        self._closed = False
         self._k32.CreateEventW.restype = ctypes.c_void_p
         self._event = self._k32.CreateEventW(None, False, False, None)
         if not self._event:
             raise SpeechError("マイク待機イベントを作成できませんでした。")
-        fmt = _WAVEFORMATEX(
-            wFormatTag=self._WAVE_FORMAT_PCM,
-            nChannels=CHANNELS,
-            nSamplesPerSec=SAMPLE_RATE,
-            nAvgBytesPerSec=SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH,
-            nBlockAlign=CHANNELS * SAMPLE_WIDTH,
-            wBitsPerSample=SAMPLE_WIDTH * 8,
-            cbSize=0,
-        )
-        res = self._winmm.waveInOpen(
-            ctypes.byref(self._hwi),
-            ctypes.c_uint32(self.device_id),
-            ctypes.byref(fmt),
-            ctypes.c_void_p(self._event),
-            0,
-            ctypes.c_uint32(self._CALLBACK_EVENT),
-        )
+        res = -1
+        for rate in (SAMPLE_RATE, 48000):
+            fmt = _WAVEFORMATEX(
+                wFormatTag=self._WAVE_FORMAT_PCM,
+                nChannels=CHANNELS,
+                nSamplesPerSec=rate,
+                nAvgBytesPerSec=rate * CHANNELS * SAMPLE_WIDTH,
+                nBlockAlign=CHANNELS * SAMPLE_WIDTH,
+                wBitsPerSample=SAMPLE_WIDTH * 8,
+                cbSize=0,
+            )
+            res = self._winmm.waveInOpen(
+                ctypes.byref(self._hwi),
+                ctypes.c_uint32(self.device_id),
+                ctypes.byref(fmt),
+                ctypes.c_void_p(self._event),
+                0,
+                ctypes.c_uint32(self._CALLBACK_EVENT),
+            )
+            if res == 0:
+                self._capture_rate = rate
+                if rate != SAMPLE_RATE:
+                    log.info("speech: opened mic at %d Hz (48k->16k downsample fallback)", rate)
+                break
         if res != 0:
             self.close()
             raise SpeechError(f"マイクを開けませんでした（winmm error {res}）。Windows の入力デバイスを確認してください。")
 
+        buf_bytes = FRAME_BYTES * (self._capture_rate // SAMPLE_RATE)
         for idx in range(self.num_buffers):
-            buf = ctypes.create_string_buffer(FRAME_BYTES)
+            buf = ctypes.create_string_buffer(buf_bytes)
             hdr = _WAVEHDR()
             hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
-            hdr.dwBufferLength = FRAME_BYTES
+            hdr.dwBufferLength = buf_bytes
             res = self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
             if res != 0:
                 self.close()
@@ -456,7 +477,7 @@ class WinMMCapture:
             raise SpeechError(f"録音を開始できませんでした（winmm error {res}）。")
 
     def read_frames(self, timeout_ms=200):
-        """Wait for completed buffers and return raw PCM byte chunks in strict FIFO order."""
+        """Wait for completed buffers and return raw 16 kHz PCM byte chunks in strict FIFO order."""
         if self._closed or not self._event:
             return []
         self._k32.WaitForSingleObject(ctypes.c_void_p(self._event), ctypes.c_uint32(timeout_ms))
@@ -471,7 +492,11 @@ class WinMMCapture:
                 break
             buf = self._buffers[idx]
             if hdr.dwBytesRecorded > 0:
-                out.append(buf.raw[:hdr.dwBytesRecorded])
+                raw = buf.raw[:hdr.dwBytesRecorded]
+                if getattr(self, "_capture_rate", SAMPLE_RATE) == 48000:
+                    raw = downsample_48k_to_16k(raw)
+                if raw:
+                    out.append(raw)
             hdr.dwBytesRecorded = 0
             hdr.dwFlags &= ~self._WHDR_DONE
             if not self._closed:
@@ -529,6 +554,8 @@ _worker_gen = 0
 _pending_wake_until = 0.0
 _active_since = 0.0
 UTTERANCE_QUEUE_MAX = 4
+SILENCE_DB_THRESHOLD = -99.0
+SILENCE_REOPEN_FRAMES = 60  # 3.0s at 50ms/frame (MIC-3)
 _state = {
     "engine": "off",       # off | starting | ready | missing | error
     "device": "",          # gpu | cpu | ""
@@ -539,6 +566,10 @@ _state = {
     "last_speech": 0.0,
     "pending_wake": False,
     "listening": False,
+    "input_db": -100.0,
+    "floor_db": -60.0,
+    "vad_active": False,
+    "last_event": "",
 }
 _input_mask_until = 0.0
 _wake_echo_lines = collections.deque(maxlen=6)  # (timestamp, phrase)
@@ -913,6 +944,10 @@ def status(cfg=None):
         "last_text": _state["last_text"],
         "pending_wake": _state["pending_wake"],
         "listening": _state["listening"],
+        "input_db": round(float(_state["input_db"]), 1),
+        "floor_db": round(float(_state["floor_db"]), 1),
+        "vad_active": bool(_state["vad_active"]),
+        "last_event": _state["last_event"],
         "installed": inst,
         "ready": inst["server"] and inst["model"],
     }
@@ -1199,6 +1234,10 @@ def _loop(cfg):
     _state["mic"] = dev_name
     _state["listening"] = True
     _state["error"] = ""
+    _state["last_event"] = "started"
+    debug_log = bool(cfg.get("speech_debug_log", False))
+    silent_frames = 0
+    silence_limit = max(1, int(cfg.get("speech_silence_reopen_frames", SILENCE_REOPEN_FRAMES)))
     log.info("speech: local capture started (mic=%s)", _state["mic"] or "default")
 
     try:
@@ -1221,6 +1260,7 @@ def _loop(cfg):
                     _active_since = now
                     _, cue_text = play_wake_cue(cfg)
                     vad.reset()
+                    _state["last_event"] = "wake_confirmed"
                     _set_line("聞いています…")
                     _emit("pet_say", text=cue_text)
                     log.info("speech: wake confirmed -> active")
@@ -1229,6 +1269,7 @@ def _loop(cfg):
             if mode == "active" and return_to_wake and wake_idle_s > 0 and (now - _active_since) >= wake_idle_s:
                 _switch_mode("wake")
                 play_sleep_cue(cfg)
+                _state["last_event"] = "idle_sleep"
                 _set_line("「Es」待機中…")
                 log.info("speech: active idle -> wake")
 
@@ -1242,23 +1283,53 @@ def _loop(cfg):
                     break
                 if time.time() < _input_mask_until:
                     continue
+                db_val = pcm_db(frame)
+                _state["input_db"] = db_val
+                if db_val <= SILENCE_DB_THRESHOLD:
+                    silent_frames += 1
+                    if silent_frames >= silence_limit:
+                        silent_frames = 0
+                        _state["last_event"] = "silence_reopen"
+                        _set_line("マイク入力が無音のため再接続しています…")
+                        log.warning("speech: 3s continuous silence (<= %.1f dBFS); reopening mic", SILENCE_DB_THRESHOLD)
+                        try:
+                            cap.close()
+                            cap = _capture_factory(device_id=dev_id) if _capture_factory is WinMMCapture else _capture_factory()
+                            cap.open()
+                            vad.reset()
+                        except Exception as e:
+                            _state["error"] = str(e)
+                            log.warning("speech: mic reopen failed: %s", e)
+                        break
+                else:
+                    silent_frames = 0
                 ev, pcm = vad.feed(frame)
+                _state["floor_db"] = vad.floor
+                _state["vad_active"] = vad.active
                 if ev == "start":
+                    _state["last_event"] = "vad_start"
+                    if debug_log:
+                        log.info("speech[diag]: vad_start db=%.1f floor=%.1f", db_val, vad.floor)
                     if _get_pending():
                         # Another word followed "Es" during delay -> cancel wake!
                         _clear_pending()
                         _state["pending_wake"] = False
+                        _state["last_event"] = "wake_cancelled"
                         _set_line("「Es」待機中…（別の言葉が続いたためキャンセル）")
                         log.info("speech: pending wake cancelled by continued speech")
                     if settings()["mode"] == "active":
                         _active_since = time.time()
                         _emit("pet_hearing")
                 elif ev == "end" and pcm:
+                    _state["last_event"] = "vad_end"
+                    if debug_log:
+                        log.info("speech[diag]: vad_end bytes=%d floor=%.1f", len(pcm), vad.floor)
                     _active_since = time.time()
                     _enqueue_utterance(pcm, cfg, wake_delay_s)
     finally:
         cap.close()
         _state["listening"] = False
+        _state["vad_active"] = False
         _state["pending_wake"] = False
         _clear_pending()
         log.info("speech: local capture stopped")

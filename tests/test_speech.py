@@ -504,6 +504,43 @@ class SpeechTest(unittest.TestCase):
         self.assertTrue(speech.is_echo(phrase, speech._recent_wake_echoes()))
         self.assertGreater(speech._input_mask_until, time.time())
 
+    def test_downsample_48k_to_16k_and_status_diagnostics(self):
+        # 6 samples at 48kHz -> 2 samples at 16kHz (box average of each 3-sample group)
+        pcm_48k = struct.pack("<6h", 300, 600, 900, -300, -600, -900)
+        pcm_16k = speech.downsample_48k_to_16k(pcm_48k)
+        self.assertEqual(struct.unpack("<2h", pcm_16k), (600, -600))
+        st = speech.status({})
+        for key in ("input_db", "floor_db", "vad_active", "last_event"):
+            self.assertIn(key, st)
+
+    def test_silence_reopen_triggers_after_threshold(self):
+        db.set_setting("speech", json.dumps({"backend": "local", "mode": "active", "use_gpu": False}))
+        opens = {"count": 0}
+        reopened = threading.Event()
+
+        class _SilentCap:
+            def open(self):
+                opens["count"] += 1
+                if opens["count"] >= 2:
+                    reopened.set()
+
+            def read_frames(self, timeout_ms=200):
+                time.sleep(0.01)
+                return [_make_frame(0)]
+
+            def close(self):
+                pass
+
+        cfg = {"speech_silence_reopen_frames": 3, "speech_debug_log": True}
+        with unittest.mock.patch.object(speech, "_capture_factory", _SilentCap), \
+                unittest.mock.patch.object(speech, "start_prewarm", lambda c=None: None):
+            try:
+                speech.start_worker(cfg)
+                self.assertTrue(reopened.wait(timeout=2.0), f"opens={opens['count']}")
+                self.assertEqual(speech._state["last_event"], "silence_reopen")
+            finally:
+                speech.stop_worker()
+
 
 def _run_case(method_name):
     case = SpeechTest(method_name)

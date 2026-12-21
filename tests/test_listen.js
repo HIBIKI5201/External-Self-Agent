@@ -244,6 +244,12 @@ async function lifecycle() {
   assert.equal(picked.text, 'エス');
   assert.equal(w.sessions[0].maxAlternatives, 3, 'SpeechRecognition must set maxAlternatives=3');
 
-  console.log('test_listen.js ok (echo + lifecycle + midway pause + microphone + stall + confidence + wake + mic2)');
+  // MIC-3: dB meter formatting
+  const { formatMeter } = require('../esagent/static/listen.js');
+  assert.equal(formatMeter(-34.2, -52.4, true), '🎙 -34dB (床 -52dB) ●');
+  assert.equal(formatMeter(-60, -58, false), '🎙 -60dB (床 -58dB)');
+  assert.equal(formatMeter(null, null, false), '');
+
+  console.log('test_listen.js ok (echo + lifecycle + midway pause + microphone + stall + confidence + wake + mic2 + mic3)');
 }
 lifecycle().catch(error => { console.error(error); process.exitCode = 1; });

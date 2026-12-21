@@ -156,7 +156,13 @@
     return { text: primary, oneshot: "", wake: false };
   }
 
-  if (typeof module !== "undefined") { module.exports = { isEcho, words, norm, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall, splitWakeOneshot, pickWakeCandidate }; return; }
+  function formatMeter(inputDb, floorDb, vadActive) {
+    if (typeof inputDb !== "number" || !Number.isFinite(inputDb)) return "";
+    const f = typeof floorDb === "number" && Number.isFinite(floorDb) ? ` (床 ${Math.round(floorDb)}dB)` : "";
+    return `🎙 ${Math.round(inputDb)}dB${f}${vadActive ? " ●" : ""}`;
+  }
+
+  if (typeof module !== "undefined") { module.exports = { isEcho, words, norm, silenceFor, fixHeard, makeVad, sureness, unsure, isWakeCall, splitWakeOneshot, pickWakeCandidate, formatMeter }; return; }
 
   // ---- the page -----------------------------------------------------------------------
   const $ = (s) => document.querySelector(s);
