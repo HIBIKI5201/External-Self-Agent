@@ -112,6 +112,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); mi
 .msg.thinking { align-self: flex-start; color: var(--muted); font-size: 12.5px; background: transparent; padding: 4px 2px; }
 .msg.thinking b { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
 .msg.thinking .detail { display: block; font-size: 12px; margin-top: 2px; }
+.msg.thinking .narration { display: block; font-size: 12.5px; color: var(--ink); margin-top: 3px; opacity: 0.9; }
 .msg.thinking .partial { display: block; margin-top: 6px; padding: 8px 12px; border-radius: 12px; color: var(--ink);
   font-size: 14px; background: var(--panel); border: 1px dashed var(--line); }
 .msg.thinking .dots { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%;
@@ -556,7 +557,7 @@ api("/api/chat/bypass").then((r) => {
 const saveQueue = () => { try { localStorage.setItem("es.queue", JSON.stringify(queue.map(({delivery, deliveryError, ...item}) => item))); } catch {} };
 saveQueue(); // persist migrated IDs before the first request, including after a reload
 let offline = false;
-let thinkStart = 0, thinkStage = "", thinkDetail = "", thinkPartial = "", thinkTimer = null, stagePoll = null;
+let thinkStart = 0, thinkStage = "", thinkDetail = "", thinkNarration = "", thinkPartial = "", thinkTimer = null, stagePoll = null;
 
 // Keeps the chat at the bottom only if it was there (#247): someone reading older messages is not
 // pulled down by the 8-second refresh or the thinking timer. Sending passes follow = true.
@@ -573,6 +574,7 @@ function renderLive(follow = nearBottom($("#log"))) {
       const label = offline ? "E.S. Agent に再接続を待っています（届いたら返事します）"
         : text.startsWith("/") ? "実行中" : `考え中${thinkStage ? `（${esc(thinkStage)}）` : ""}`;
       html += `<div class="msg thinking"><span class="dots"></span>${label} <b>${secs}s</b>` +
+        (typeof thinkNarration !== "undefined" && thinkNarration && !thinkPartial ? `<span class="narration">${esc(thinkNarration)}</span>` : "") +
         (thinkDetail ? `<span class="detail">${esc(thinkDetail)}</span>` : "") +
         (thinkPartial ? `<span class="partial">${esc(thinkPartial)}</span>` : "") + `</div>`;
     } else {
@@ -597,13 +599,13 @@ async function pumpQueue() {
   while (queue.length) {
     busy = true;
     document.querySelectorAll("button[data-offer]").forEach(b => { b.disabled = true; });
-    thinkStart = performance.now(); thinkStage = thinkDetail = thinkPartial = "";
+    thinkStart = performance.now(); thinkStage = thinkDetail = thinkNarration = thinkPartial = "";
     window.Es?.thinking(true);
     thinkTimer = setInterval(renderLive, 100);
     stagePoll = setInterval(async () => {
       try {
         const p = await api("/api/progress");
-        if (p.busy && (!queue[0]?.jobId || (p.requestId === queue[0].jobId && p.revision === queue[0].revision))) { thinkStage = p.stage || thinkStage; thinkDetail = p.detail || ""; thinkPartial = p.partial || ""; }
+        if (p.busy && (!queue[0]?.jobId || (p.requestId === queue[0].jobId && p.revision === queue[0].revision))) { thinkStage = p.stage || thinkStage; thinkDetail = p.detail || ""; thinkNarration = p.narration || ""; thinkPartial = p.partial || ""; }
       } catch {}
     }, 500);
     renderLive();
