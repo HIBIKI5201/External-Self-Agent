@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import db
 import llm
 import memory_offer
+import voice
 import projects
 import recurring
 import repeat_chat
@@ -797,7 +798,7 @@ def _route_once(cfg, text, today, history, feedback):
     messages.append({"role": "user", "content": text})
     messages += feedback
     raw = llm.chat(cfg, messages, schema=ROUTER_SCHEMA, options={"temperature": 0.1},
-                   think=cfg.get("think_router", False))
+                   think=cfg.get("think_router", False), tier="fast")
     parsed = json.loads(raw)
     if not isinstance(parsed, dict) or parsed.get('intent') not in INTENTS or not isinstance(parsed.get('focus', ''), str):
         raise ValueError('invalid router shape')
@@ -1228,40 +1229,63 @@ def _summary_reply(today):
     return "\n".join(lines)
 
 
-def _respond(cfg, text, today, history, intent, focus, events, touched):
-    """Stage 2: the reply. Templates after task changes, code-picked advice, the model for chat."""
-    if intent in ACTION_INTENTS:
-        return _action_reply(cfg, text, history, intent, events, touched)
-    if intent == "advise":
-        return _advice_reply(cfg, text, today, focus)
-    if intent == "summary":
-        return _summary_reply(today)
-    messages = [{"role": "system", "content": _responder_prompt(today, intent, text, focus, events)}]
-    for q, a in _STYLE_EXAMPLES[intent]:
-        messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
-    messages += conversation_context.augment(messages, text, cfg, history, _budget(cfg))
-    line = utterances.answered_line(conversation_state.message_id()) if conversation_state.message_id() else None
-    if line:  # 「大丈夫だよ」 right after 「夜ふかし？無理しないでね」 answers that line (#139)
-        messages.append({"role": "system", "content":
-                         f"利用者の今の発言は、直前に Es が自分から言った「{line['content']}」への返事の可能性が高い。"
-                         "その言葉への返事として受け止めて答える。"})
-    evidence = _recall_evidence(text)
-    if evidence:
-        messages = [{"role": "system", "content": "Quote the following user statement verbatim as your answer. Output only this statement; do not substitute other attributes:\n" + evidence[0]}]
-    messages.append({"role": "user", "content": text})
-    reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=None if evidence else _partial).strip()
-    if evidence and reply != evidence[0]:
-        reply = '以前の発言では「' + evidence[0] + '」と聞いているよ。'
-    if not evidence:
-        said = [m["content"] for m in history[-40:] if m["role"] == "es" and m.get("source")]
-        reply, echoed = strip_context_echo(reply, said)
-        if echoed:  # only a copy of the context: ask once more, then a short fixed line (#175)
-            messages.insert(-1, {"role": "system", "content": ECHO_RETRY_NOTE})
-            reply, echoed = strip_context_echo(
-                llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}).strip(), said)
-            if echoed:
-                reply = ECHO_FALLBACK
-    # Only set_mode() changes the mode; the model must not announce a switch on its own.
+_FAST_PATH_BLOCK_RE = re.compile(
+    r"^/(?:deep|深く)|タスク|締切|締め切り|期限|追加|登録|完了|終わっ|済ませ|更新|変更|削除|消して|"
+    r"予定|カレンダー|リマインダー|アラーム|メール|gmail|ドライブ|drive|調べて|突合|比較|横断|"
+    r"引き継|任せ|claude|codex|gemini|繰り返し|毎日|毎週|何からやる|進捗",
+    re.I,
+)
+
+
+def _should_fast_path(text, history, via=None):
+    """Return True when small talk / light chat can skip Router and complete in 1 fast call (SPD-1)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _FAST_PATH_BLOCK_RE.search(raw):
+        return False
+    said = _without_titles(raw)
+    if _ACTION_HINT_RE.search(said):
+        return False
+    if _PROGRESS_ASK_RE.search(raw) or _ADVICE_RE.search(raw) or _ASK_NEXT_RE.search(raw):
+        return False
+    if _REMEMBER_RE.search(raw) or _OPERATION_ASK_RE.search(raw) or _REFERENCE_RE.search(raw):
+        return False
+    last_reply = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    if _YES_RE.search(raw) and _LIST_LINE_RE.search(last_reply):
+        return False
+    if _named_tasks(raw, db.list_tasks()):
+        return False
+    talking = db.get_setting("chat_mode", "work") == "talk"
+    if talking or _TALK_START_RE.search(raw):
+        return True
+    if _CONSULT_RE.search(raw) or _WISH_RE.search(raw):
+        return True
+    return len(raw) <= 120
+
+
+def _fast_responder_prompt(today, text):
+    """Lightweight prompt for fast-path small talk (omits full task list and schedule blocks)."""
+    memories = "\n".join(f"- {m['content']}" for m in db.list_memories()[:10]) or "(none)"
+    return f"""{PERSONA}
+
+Today is {today.isoformat()} ({WEEKDAYS[today.weekday()]}), now {dt.datetime.now():%H:%M}.
+
+Things the user asked you to remember:
+{memories}
+
+This is conversation, not task management. Talk like a friendly, curious companion:
+react to what the user said, share a short thought, and ask at most one follow-up question.
+Pick up one concrete detail from the user's latest message (a name, an event, a feeling) and respond to it.
+Sometimes a short reaction without a question is best. Do not close with a generic invitation such as
+「何でも話してね」「いつでも聞かせて」, and do not repeat a question or closing line from your earlier replies.
+Do not explain your own limits (sound, files, the web) unless the user asks about them.
+Stay on the user's topic; do not switch to another topic unless they ask.
+Do not suggest tasks unless the user asks about them.
+"""
+
+
+def _postprocess_chat_reply(reply, text, history, events, intent, evidence):
     reply = _MODE_CLAIM_RE.sub("", reply).strip()
     if _TALK_START_RE.search(text) and db.get_setting("chat_mode", "work") == "work":
         reply += "\n（雑談モードにする？上のボタンか「雑談モードにして」で切り替えられるよ）"
@@ -1285,6 +1309,89 @@ def _respond(cfg, text, today, history, intent, focus, events, touched):
         reply += "\n" + FEATURE_OFFER
     elif intent == "chat" and not evidence:
         reply = tidy_chat_reply(reply, text, history)
+    return reply
+
+
+def _make_stream_callback(evidence, speaker):
+    if evidence:
+        return None
+    def _on_text(full_text):
+        _partial(full_text)
+        if speaker is not None:
+            speaker.feed(full_text)
+    return _on_text
+
+
+def _respond_fast(cfg, text, today, history, speaker=None):
+    """1-call fast path for small talk and light chat (SPD-1)."""
+    conversation_state.stage("返事を考え中")
+    messages = [{"role": "system", "content": _fast_responder_prompt(today, text)}]
+    messages += conversation_context.augment(messages, text, cfg, history, min(_budget(cfg), 2000))
+    line = utterances.answered_line(conversation_state.message_id()) if conversation_state.message_id() else None
+    if line:
+        messages.append({"role": "system", "content":
+                         f"利用者の今の発言は、直前に Es が自分から言った「{line['content']}」への返事の可能性が高い。"
+                         "その言葉への返事として受け止めて答える。"})
+    evidence = _recall_evidence(text)
+    if evidence:
+        messages = [{"role": "system", "content": "Quote the following user statement verbatim as your answer. Output only this statement; do not substitute other attributes:\n" + evidence[0]}]
+    messages.append({"role": "user", "content": text})
+    on_text = _make_stream_callback(evidence, speaker)
+    reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=on_text, tier="fast").strip()
+    if evidence and reply != evidence[0]:
+        reply = '以前の発言では「' + evidence[0] + '」と聞いているよ。'
+    if not evidence:
+        said = [m["content"] for m in history[-40:] if m["role"] == "es" and m.get("source")]
+        reply, echoed = strip_context_echo(reply, said)
+        if echoed:
+            messages.insert(-1, {"role": "system", "content": ECHO_RETRY_NOTE})
+            reply, echoed = strip_context_echo(
+                llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, tier="fast").strip(), said)
+            if echoed:
+                reply = ECHO_FALLBACK
+    reply = _postprocess_chat_reply(reply, text, history, [], "chat", evidence)
+    if speaker is not None and not evidence:
+        speaker.flush(reply)
+    return reply
+
+
+def _respond(cfg, text, today, history, intent, focus, events, touched, speaker=None):
+    """Stage 2: the reply. Templates after task changes, code-picked advice, the model for chat."""
+    if intent in ACTION_INTENTS:
+        return _action_reply(cfg, text, history, intent, events, touched)
+    if intent == "advise":
+        return _advice_reply(cfg, text, today, focus)
+    if intent == "summary":
+        return _summary_reply(today)
+    messages = [{"role": "system", "content": _responder_prompt(today, intent, text, focus, events)}]
+    for q, a in _STYLE_EXAMPLES[intent]:
+        messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+    messages += conversation_context.augment(messages, text, cfg, history, _budget(cfg))
+    line = utterances.answered_line(conversation_state.message_id()) if conversation_state.message_id() else None
+    if line:  # 「大丈夫だよ」 right after 「夜ふかし？無理しないでね」 answers that line (#139)
+        messages.append({"role": "system", "content":
+                         f"利用者の今の発言は、直前に Es が自分から言った「{line['content']}」への返事の可能性が高い。"
+                         "その言葉への返事として受け止めて答える。"})
+    evidence = _recall_evidence(text)
+    if evidence:
+        messages = [{"role": "system", "content": "Quote the following user statement verbatim as your answer. Output only this statement; do not substitute other attributes:\n" + evidence[0]}]
+    messages.append({"role": "user", "content": text})
+    on_text = _make_stream_callback(evidence, speaker)
+    reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=on_text, tier="fast").strip()
+    if evidence and reply != evidence[0]:
+        reply = '以前の発言では「' + evidence[0] + '」と聞いているよ。'
+    if not evidence:
+        said = [m["content"] for m in history[-40:] if m["role"] == "es" and m.get("source")]
+        reply, echoed = strip_context_echo(reply, said)
+        if echoed:  # only a copy of the context: ask once more, then a short fixed line (#175)
+            messages.insert(-1, {"role": "system", "content": ECHO_RETRY_NOTE})
+            reply, echoed = strip_context_echo(
+                llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, tier="fast").strip(), said)
+            if echoed:
+                reply = ECHO_FALLBACK
+    reply = _postprocess_chat_reply(reply, text, history, events, intent, evidence)
+    if speaker is not None and not evidence:
+        speaker.flush(reply)
     return reply
 
 
@@ -2373,6 +2480,9 @@ def _chat(text, cfg, message_id=None, via=None):
     else:
         db.set_message_status(message_id, None)
     conversation_state.set_message_id(message_id)
+    cur_job = jobs.CURRENT.get() or {}
+    stream_key = f"job:{cur_job.get('request_id') or message_id}:{cur_job.get('revision') or 0}"
+    speaker = voice.StreamSpeaker(cfg, stream_key)
     try:
         name, hit = _fixed_reply(Turn(text, cfg, message_id, history, annotated, via))
         if hit is not None:
@@ -2380,6 +2490,10 @@ def _chat(text, cfg, message_id=None, via=None):
         if _REMEMBER_RE.search(text) and not _ACTION_HINT_RE.search(text):
             conversation_state.stage("覚えています")
             reply, intent, events, handoffs = _remember(cfg, text, history), "remember", [], []
+        elif _should_fast_path(text, history, via=via):
+            conversation_state.set_detail(_INTENT_LABELS["chat"])
+            intent, events, handoffs = "chat", [], []
+            reply = _respond_fast(cfg, annotated, today, history, speaker=speaker)
         else:
             route_text = annotated
             last_reply = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
@@ -2417,7 +2531,7 @@ def _chat(text, cfg, message_id=None, via=None):
                     events = ["⚠ " + "".join(f"「{w}」" for w in which) + "のどれのことか分からなかったため実行しませんでした"]
                 conversation_state.stage("返事を考え中")
                 try:
-                    reply = _respond(cfg, annotated, today, history, intent, focus, events, touched)
+                    reply = _respond(cfg, annotated, today, history, intent, focus, events, touched, speaker=speaker)
                 except llm.LLMError as e:
                     if not changed(events, handoffs):
                         raise
@@ -2448,4 +2562,7 @@ def _chat(text, cfg, message_id=None, via=None):
     elif remember:
         choices.publish('memory', {'content': remember})
         memory_offer.offered()
-    return {"reply": reply, "events": events, "handoffs": handoffs, "intent": intent}
+    out = {"reply": reply, "events": events, "handoffs": handoffs, "intent": intent}
+    if speaker.spoken:
+        out["spoken"] = True
+    return out
