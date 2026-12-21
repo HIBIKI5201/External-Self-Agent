@@ -42,9 +42,16 @@ class TimedOut(Unavailable):
         super().__init__(f"返事に {seconds} 秒以上かかったので打ち切りました（Gemini CLI）。")
 
 
+class RateLimited(Unavailable):
+    """Gemini CLI hit HTTP 429 / quota exhaustion."""
+
+
 def settings(cfg):
+    llm_cfg = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
+    p_cfg = llm_cfg.get("providers") if isinstance(llm_cfg.get("providers"), dict) else {}
+    p_own = p_cfg.get("gemini_cli") if isinstance(p_cfg.get("gemini_cli"), dict) else {}
     own = cfg.get("gemini") if isinstance(cfg.get("gemini"), dict) else {}
-    return {**DEFAULTS, **own}
+    return {**DEFAULTS, **own, **p_own}
 
 
 def executable(cfg):
@@ -226,15 +233,15 @@ def parse_tool_reply(text):
 
 # ---- CLI invocation ------------------------------------------------------------------
 
-def build_command(cfg, exe):
+def build_command(cfg, exe, model=None):
     s = settings(cfg)
     args = [exe, "-p", " ", "-o", "stream-json", "--skip-trust"]
     mode = str(s.get("approval_mode") or "plan").strip()
     if mode:
         args += ["--approval-mode", mode]
-    model = model_name(cfg)
-    if model and model.lower() != "auto":
-        args += ["-m", model]
+    chosen = str(model).strip() if model is not None and str(model).strip() else model_name(cfg)
+    if chosen and chosen.lower() != "auto":
+        args += ["-m", chosen]
     return args
 
 
@@ -252,7 +259,7 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     schema = body.get("format")
     tools = body.get("tools")
     prompt = format_prompt(body["messages"], schema=schema, tools=tools)
-    cmd = build_command(cfg, exe)
+    cmd = build_command(cfg, exe, model=body.get("model"))
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     cwd = _cwd()
 
@@ -356,7 +363,11 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     stderr_text = "".join(stderr_chunks).strip()
     if proc.returncode != 0 and not text.strip():
         detail = (stream_error or stderr_text or f"exit {proc.returncode}")[:300]
-        offline_hint = any(w in detail.lower() for w in ("enotfound", "econnrefused", "etimedout", "network", "fetch failed"))
+        low = detail.lower()
+        if "429" in low or "resource_exhausted" in low or "rate limit" in low:
+            STATE.update(down_until=time.time() + retry, error=detail, at=time.time())
+            raise RateLimited(f"Gemini CLI がレート制限に達しました: {detail}")
+        offline_hint = any(w in low for w in ("enotfound", "econnrefused", "etimedout", "network", "fetch failed"))
         _down(f"Gemini CLI がエラーを返しました: {detail}", retry, offline_hint=offline_hint)
 
     if not text.strip():
