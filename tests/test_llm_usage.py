@@ -184,6 +184,18 @@ def test_server_usage_routes():
     assert os.path.isfile(usage_html)
 
 
+def test_usage_chat_command():
+    import skills
+    with Sandbox(copy_real=False) as sb:
+        assert "usage" in skills.load()
+        assert any(c["name"] == "/usage" for c in skills.catalog())
+        llm_usage.record("gemini_cli", "gemini-2.5-flash", stage="chat_fast", usage={"prompt_tokens": 80, "output_tokens": 20})
+        res_all = skills.run("/usage", sb.cfg)
+        assert "LLM使用量" in res_all["reply"] and "100 tokens" in res_all["reply"]
+        res_prov = skills.run("/usage gemini_cli", sb.cfg)
+        assert "gemini_cli" in res_prov["reply"]
+
+
 if __name__ == "__main__":
     test_record_multi_provider_and_total_token_completion()
     test_pt_reset_boundary_standard_and_dst()
@@ -191,4 +203,5 @@ if __name__ == "__main__":
     test_llm_call_records_ok_and_429_and_is_scratch_table()
     test_summary_analytics_export_and_limits()
     test_server_usage_routes()
+    test_usage_chat_command()
     print("test_llm_usage ok")
