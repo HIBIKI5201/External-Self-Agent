@@ -56,15 +56,44 @@ def _level(seconds):
 def stats(today=None):
     today = today or dt.date.today()
     daily = _daily()
+    input_days = {}
+    try:
+        import input_tracker
+        input_days = input_tracker.daily_map()
+    except Exception:
+        input_days = {}
+    combined = dict(daily)
+    for d, row in input_days.items():
+        b = int(row.get("bonus_seconds") or 0)
+        if b > 0:
+            combined[d] = combined.get(d, 0) + b
     window = [today - dt.timedelta(days=i) for i in range(WINDOW_DAYS - 1, -1, -1)]
-    seconds = sum(daily.get(d, 0) for d in window)
+    seconds = sum(combined.get(d, 0) for d in window)
+    bonus_window = sum(int((input_days.get(d) or {}).get("bonus_seconds") or 0) for d in window)
     best = _level(seconds)
-    if daily:  # the highest any 30-day window has reached, from the first record until today
-        day, total = min(daily), 0
+    if combined:  # the highest any 30-day window has reached, from the first record until today
+        day, total = min(combined), 0
         while day <= today:
-            total += daily.get(day, 0) - daily.get(day - dt.timedelta(days=WINDOW_DAYS), 0)
+            total += combined.get(day, 0) - combined.get(day - dt.timedelta(days=WINDOW_DAYS), 0)
             best = max(best, _level(total))
             day += dt.timedelta(days=1)
-    return {"level": best, "seconds": seconds, "window_level": _level(seconds),
-            "to_next": best * LEVEL_SECONDS - seconds, "today": daily.get(today, 0),
-            "days": [{"date": d.isoformat(), "seconds": daily.get(d, 0)} for d in window]}
+    today_input = input_days.get(today) or {"keys": 0, "clicks": 0, "mouse_px": 0, "active_sec": 0, "bonus_seconds": 0}
+    return {
+        "level": best,
+        "seconds": seconds,
+        "focus_seconds": sum(daily.get(d, 0) for d in window),
+        "input_bonus_seconds": bonus_window,
+        "input_today": today_input,
+        "window_level": _level(seconds),
+        "to_next": best * LEVEL_SECONDS - seconds,
+        "today": combined.get(today, 0),
+        "days": [
+            {
+                "date": d.isoformat(),
+                "seconds": combined.get(d, 0),
+                "focus_seconds": daily.get(d, 0),
+                "bonus_seconds": int((input_days.get(d) or {}).get("bonus_seconds") or 0),
+            }
+            for d in window
+        ],
+    }

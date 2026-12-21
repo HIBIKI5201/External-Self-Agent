@@ -436,7 +436,21 @@ def _v9_task_source(con):
     con.execute("CREATE INDEX IF NOT EXISTS tasks_source ON tasks(source, status)")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source]
+def _v10_input_daily(con):
+    # Count-only daily keyboard/mouse activity totals (no key contents stored).
+    # Scratch state (conversation_jobs.SCRATCH_TABLES): background flushes never disturb chat jobs.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS input_daily("
+        "day TEXT PRIMARY KEY, "
+        "keys INTEGER NOT NULL DEFAULT 0, "
+        "clicks INTEGER NOT NULL DEFAULT 0, "
+        "mouse_px INTEGER NOT NULL DEFAULT 0, "
+        "active_sec INTEGER NOT NULL DEFAULT 0, "
+        "updated_at TEXT NOT NULL)"
+    )
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source, _v10_input_daily]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 
