@@ -399,6 +399,7 @@ GET = _table({
     "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
     "/api/agents": Route(_agents),
     "/api/mcp/tasks": Route(lambda q: {"tasks": db.list_mcp_tasks(include_done=_arg(q, "include_done", "") in ("1", "true", "yes"), limit=50)}),
+    "/api/input/stats": Route(lambda q: __import__("input_tracker").stats(days=int(_arg(q, "days", "30") or 30))),
     "/api/resources": Route(lambda q: {"resources": agent_hub.list_resources(project=(q.get("project") or None))}),
     "/oauth/callback": Route(_oauth_callback),
     # the browser asks on every page load; there is no icon (#209)
@@ -1101,6 +1102,8 @@ def main():
     threading.Thread(target=_reminder_loop, name="reminders", daemon=True).start()
     threading.Thread(target=_pending_loop, name="pending", daemon=True).start()
     speech.start(CFG, on_transcript=_speech_transcript, on_event=_speech_event)
+    import input_tracker
+    input_tracker.start(CFG)
     if pet_enabled():
         _start_pet()
     log.info("EsAgent listening on http://127.0.0.1:%s", CFG["port"])

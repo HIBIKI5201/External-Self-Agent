@@ -31,6 +31,7 @@ SCRATCH_TABLES = {
     "agent_notices",      # short notes between coding agents; expire after a day (#355)
     "resource_locks",     # shared resource FIFO locks & queues; expire by TTL (#364)
     "llm_usage_events",   # LLM token & rate-limit cache; purged by usage_cache_days (USG-1)
+    "input_daily",        # background count-only keyboard/mouse totals; never disturbs chat jobs
 }
 DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
