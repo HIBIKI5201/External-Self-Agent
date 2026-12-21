@@ -34,6 +34,7 @@ import gsync  # noqa: E402
 import handoff  # noqa: E402
 import linked_todos  # noqa: E402
 import llm  # noqa: E402
+import llm_usage  # noqa: E402
 import events  # noqa: E402
 import media  # noqa: E402
 import pomodoro  # noqa: E402
@@ -325,9 +326,9 @@ def _oauth_callback(q):
 
 
 def _usage_llm(q):
-    prov = (q.get("provider") or "").strip() or None
+    prov = _arg(q, "provider").strip() or None
     try:
-        days = int(q.get("days") or llm_usage.cache_days(CFG))
+        days = int(_arg(q, "days") or llm_usage.cache_days(CFG))
     except (TypeError, ValueError):
         days = llm_usage.cache_days(CFG)
     return {
@@ -337,10 +338,10 @@ def _usage_llm(q):
 
 
 def _usage_llm_export(q):
-    prov = (q.get("provider") or "").strip() or None
-    fmt = (q.get("format") or q.get("fmt") or "csv").strip().lower()
+    prov = _arg(q, "provider").strip() or None
+    fmt = (_arg(q, "format") or _arg(q, "fmt") or "csv").strip().lower()
     try:
-        days = int(q.get("days") or llm_usage.cache_days(CFG))
+        days = int(_arg(q, "days") or llm_usage.cache_days(CFG))
     except (TypeError, ValueError):
         days = llm_usage.cache_days(CFG)
     data, ctype, _fname = llm_usage.export_rows(days=days, fmt=fmt, provider=prov)
