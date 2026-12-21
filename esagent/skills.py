@@ -544,6 +544,11 @@ def _run(text, cfg, message_id=None, timing=None):
                 except llm.LLMError:
                     db.set_message_status(message_id, "pending")
                     return {"reply": "", "events": [], "handoffs": [], "pending": True, "note": brain.PENDING_NOTE}
+        elif skill["action"] == "usage":
+            import llm_usage
+            prov = args.strip() or None
+            reply = llm_usage.describe(cfg, provider=prov)
+            handoffs = []
         elif skill["action"] == "next":  # uses the model, so share the chat's lock and progress
             with conversation_state.running("次にやることを考え中"):
                 timing["started_at"] = db.now()
