@@ -2412,6 +2412,21 @@ def _fixed_feature(t):
     return Fixed(feature[0], "feature", feature[1]) if feature else None
 
 
+_WAKE_ONLY_RE = re.compile(
+    r"^(?:ねえ|ねぇ|おい|あの|ちょっと|やあ|はーい|はい)?[\s　、,。．.!！?？]*"
+    r"(?:えす|エス|イーエス|es|e\.?s\.?)"
+    r"[\s　、,。．.!！?？ー〜~っッ]*(?:ちゃん|くん|さん)?[\s　、,。．.!！?？ー〜~]*$",
+    re.I,
+)
+
+
+def _fixed_wake(t):
+    raw = (t.text or "").strip()
+    if raw and _WAKE_ONLY_RE.match(raw):
+        return Fixed("はい、どうしたの？", "chat")
+    return None
+
+
 # The fixed replies, tried in this order before the model is asked; the first that answers wins.
 # This list is the source of truth for the order (AS-02). An earlier entry that matches too much takes
 # the words of a later one (#113, #134, #193): tests/test_fixed_reply_order.py checks which entry
@@ -2419,6 +2434,7 @@ def _fixed_feature(t):
 FIXED_REPLIES = (
     ("game", _fixed_game),                        # しりとり (conversation_game)
     ("es_reply", _fixed_es_reply),                # 「終わったよ」 to Es's own question (#139)
+    ("wake", _fixed_wake),                        # bare wake-word call（「えす。」「ねえエス」「Es」）
     ("schedule", _fixed_schedule),                # 「明日の予定は？」 (#157)
     ("calendar_add", _fixed_calendar_add),        # 「11/22の予定にXを追加して」 (#287)
     ("ability", _fixed_ability),                  # 「喋れるようになった？」 (#120)
