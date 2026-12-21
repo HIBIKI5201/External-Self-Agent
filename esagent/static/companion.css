@@ -135,6 +135,10 @@
 /* compact bar (the cat lives on the desktop now) */
 #scene { display: block; height: auto; overflow: visible; }
 #scene #controls { border-left: 0; flex-direction: row; align-items: center; gap: 18px; padding: 8px 18px; flex-wrap: wrap; }
+aside #scene { border-bottom: 0; }
+aside #scene #controls { flex-direction: column; align-items: stretch; gap: 10px; padding: 10px 12px; }
+aside #scene .bond-row { flex-wrap: wrap; gap: 10px; }
+aside #scene #esline { padding: 6px 12px; }
 #scene .pomo-main { min-width: 120px; }
 #scene .pomo-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 #scene #pomo-time { font-size: 28px; }
