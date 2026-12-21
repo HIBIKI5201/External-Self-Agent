@@ -324,12 +324,44 @@ def _oauth_callback(q):
     return Raw(200, page.encode("utf-8"), "text/html; charset=utf-8")
 
 
+def _usage_llm(q):
+    prov = (q.get("provider") or "").strip() or None
+    try:
+        days = int(q.get("days") or llm_usage.cache_days(CFG))
+    except (TypeError, ValueError):
+        days = llm_usage.cache_days(CFG)
+    return {
+        "summary": llm_usage.summary(CFG, provider=prov),
+        "analytics": llm_usage.analytics(CFG, days=days, provider=prov),
+    }
+
+
+def _usage_llm_export(q):
+    prov = (q.get("provider") or "").strip() or None
+    fmt = (q.get("format") or q.get("fmt") or "csv").strip().lower()
+    try:
+        days = int(q.get("days") or llm_usage.cache_days(CFG))
+    except (TypeError, ValueError):
+        days = llm_usage.cache_days(CFG)
+    data, ctype, _fname = llm_usage.export_rows(days=days, fmt=fmt, provider=prov)
+    return Raw(200, data, ctype)
+
+
+def _usage_llm_limits(body):
+    saved = llm_usage.save_limits(CFG, body or {})
+    return {"ok": True, **saved, "rate_limits": llm_usage.get_rate_limits(CFG)}
+
+
 GET = _table({
     "/": Route(_page("index.html")),
     "/index.html": Route(_page("index.html")),
     "/admin": Route(_page("admin.html")),
+    "/usage": Route(_page("usage.html")),
     "/youtube-setup": Route(_page("youtube-setup.html")),
     r"/static/(.+)": Route(_static),
+    "/api/usage/llm": Route(_usage_llm),
+    "/api/usage/gemini": Route(_usage_llm),
+    "/api/usage/llm/export": Route(_usage_llm_export),
     "/api/chat/job": Route(_chat_job),
     "/api/calendar": Route(_calendar),
     "/api/contacts": Route(lambda q: {**contacts_inbox.contacts_status(),
@@ -759,6 +791,7 @@ POST = _table({
     r"/api/agents/([A-Za-z0-9_.-]{1,80})/release": Route(_agent_release),
     "/api/admin/project/draft": Route(_project_draft, syncs=True),
     "/api/admin/config": Route(_admin_config, syncs=True),
+    "/api/usage/llm/limits": Route(_usage_llm_limits),
     "/api/mode": Route(_mode),
     "/api/pet/enabled": Route(_pet_enabled),
     "/api/pet/chat": Route(_pet_chat),
