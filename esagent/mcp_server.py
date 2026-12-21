@@ -228,8 +228,9 @@ def call_tool(name, args):
                 if not db.find_project(con, args["project"]):
                     names = "、".join(p["name"] for p in db.list_projects())
                     return {"error": f"project not found: {args['project']} (projects: {names})"}  # #197
+        src_ai = (args.get("source_ai") or "MCP").strip()[:30] or "MCP"
         task = db.add_task(args["title"], project=args.get("project"), due=args.get("due"),
-                           notes=args.get("notes", ""))
+                           notes=args.get("notes", ""), source="mcp", source_ai=src_ai)
         try:
             title = str(task.get("title") or args["title"]).strip()[:120]
             local_api.notify_es(
