@@ -171,8 +171,7 @@ def test_big_changes_are_said_once_in_the_days_first_talk():
     with Sandbox(copy_real=False) as sb, connected(), patch.object(calendar_view, "_req", google.req):
         calendar_view.calendars(refresh=True)
         calendar_view.sync()
-        assert calendar_view.changes_line() == ""  # the first sync is not news
-        db.set_setting("calendar_changes_day", "")
+        assert calendar_view.pending_changes() == []  # the first sync is not news
         events = google.events["me@example.com"]
         events.append({"id": "n1", "summary": "合宿", "start": day(10), "end": day(12)})
         events.append({"id": "n2", "summary": "短い電話", "start": day(2, 9), "end": day(2, 10)})
@@ -198,3 +197,38 @@ def test_big_changes_are_said_once_in_the_days_first_talk():
 def brain_mod():
     import brain
     return brain
+
+
+def _ev(key, start, end, all_day=0, title="予定"):
+    return {"cal_id": "c", "event_id": key, "title": title, "start": start, "end": end, "all_day": all_day}
+
+
+def test_shrunk_moved_out_of_range_and_failed_first_sync_cases():
+    """Review of #157: a big event made short is a change; one moved past the kept range is not removed;
+    a failed first sync does not make every event news."""
+    d = (TODAY + dt.timedelta(days=10)).isoformat()
+    big, short = _ev("a", d + "T09:00", d + "T12:00"), _ev("a", d + "T09:00", d + "T10:00")
+    assert [c["kind"] for c in calendar_view.changes_between([big], [short], TODAY)] == ["moved"]
+    assert calendar_view.changes_between([big], [], TODAY, fetched={("c", "a")}) == []  # moved out of range
+    assert [c["kind"] for c in calendar_view.changes_between([big], [], TODAY)] == ["removed"]
+    google = FakeGoogle()
+    with Sandbox(copy_real=False), connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        db.set_setting("calendar_sync", json.dumps({"at": db.now(), "error": "offline"}))
+        calendar_view.sync()
+        assert calendar_view.pending_changes() == []
+
+
+def test_changes_are_kept_when_the_reply_is_not_stored():
+    """Review of #157: taken only once the reply is stored; a change added meanwhile stays."""
+    with Sandbox(copy_real=False):
+        a = {"kind": "added", "title": "合宿", "line": "・1/10（土） 〜1/12 合宿"}
+        b = {"kind": "added", "title": "発表会", "line": "・1/3（土） 13:00 発表会"}
+        calendar_view._remember_changes([a])
+        found = calendar_view.pending_changes()
+        assert found == [a]
+        calendar_view._remember_changes([b])  # the sync adds while the reply is written
+        assert calendar_view.pending_changes() == [a, b]  # nothing taken before the reply is stored
+        calendar_view.told_changes(found)
+        assert calendar_view.pending_changes() == []  # told today
+        assert json.loads(db.get_setting("calendar_changes")) == [b]  # kept for the next day

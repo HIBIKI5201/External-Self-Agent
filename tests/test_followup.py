@@ -48,7 +48,9 @@ def test_note_is_added_once_from_the_saved_values_and_spoken_first_sentence():
 def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
     with Sandbox(copy_real=False) as sb:
         db.add_task("レポートを書く", notes="参考文献は図書館の3冊")
-        notes = iter(["「企画書を提出」を追加しました。", "Notion で整理しよう。", "なし", "メモの3冊を先に読もう。"])
+        db.add_task("歯医者を予約")
+        notes = iter(["「企画書を提出」を追加しました。", "「歯医者を予約」も先に進めよう。", "Notion で整理しよう。", "なし",
+                      "メモの3冊を先に読もう。"])
         threads = []
         real_start = followup.start
 
@@ -61,7 +63,7 @@ def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
                 patch("voice.say", lambda *a, **k: None):
             r = sb.chat("何からやる？")
             assert not r.get("followup") and not threads
-            for _ in range(3):  # an operation claim, an unknown tool name, nothing to add: dropped
+            for _ in range(4):  # an operation claim, a task it was not given, an unknown tool, nothing to add
                 before = len(db.recent_messages(50))
                 sb.chat(Q)
                 threads[-1].join(5)

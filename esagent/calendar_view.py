@@ -135,16 +135,21 @@ def _big(e):
     return hours >= BIG_HOURS
 
 
-def changes_between(old, new, today):
-    """[{kind: added|removed|moved, title, line}] for big events that start today or later."""
+def changes_between(old, new, today, fetched=()):
+    """[{kind: added|removed|moved, title, line}] for big events that start today or later.
+    fetched: keys of every event the calendar returned, also those not kept (too far ahead), so an
+    event moved out of the kept range is not taken for a removed one."""
     old = {(e["cal_id"], e["event_id"]): e for e in old}
     new = {(e["cal_id"], e["event_id"]): e for e in new}
+    fetched = set(fetched)
     out = []
     for key, e in new.items():
-        if e["start"][:10] < today.isoformat() or not _big(e):
-            continue
         before = old.get(key)
+        if e["start"][:10] < today.isoformat() or not (_big(e) or (before is not None and _big(before))):
+            continue
         if before is None:
+            if not _big(e):
+                continue
             # A short event can be new only because the window moved on by a day: not a change.
             if e["all_day"] or e["start"][:10] != e["end"][:10] or \
                     (dt.date.fromisoformat(e["start"][:10]) - today).days < DETAIL_DAYS - 1:
@@ -152,31 +157,50 @@ def changes_between(old, new, today):
         elif (before["start"], before["end"]) != (e["start"], e["end"]):
             out.append({"kind": "moved", "title": e["title"], "line": _line(e)})
     for key, e in old.items():
-        if key not in new and e["start"][:10] >= today.isoformat() and _big(e):
+        if key not in new and key not in fetched and e["start"][:10] >= today.isoformat() and _big(e):
             out.append({"kind": "removed", "title": e["title"], "line": _line(e)})
     return out
+
+
+_changes_lock = threading.Lock()  # the sync adds, the conversation takes: one at a time
 
 
 def _remember_changes(found):
     if not found:
         return
-    kept = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
-    seen = {(c["kind"], c["line"]) for c in kept}
-    kept += [c for c in found if (c["kind"], c["line"]) not in seen]
-    db.set_setting("calendar_changes", json.dumps(kept[-CHANGES_MAX:], ensure_ascii=False))
+    with _changes_lock:
+        kept = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
+        seen = {(c["kind"], c["line"]) for c in kept}
+        kept += [c for c in found if (c["kind"], c["line"]) not in seen]
+        db.set_setting("calendar_changes", json.dumps(kept[-CHANGES_MAX:], ensure_ascii=False))
 
 
-def changes_line(now=None):
-    """One line on the remembered changes for the day's first conversation, or "" (and forget them)."""
-    now = now or dt.datetime.now()
-    day = (now - dt.timedelta(hours=5)).date().isoformat()
-    if db.get_setting("calendar_changes_day") == day:
-        return ""
-    found = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
-    db.set_setting("calendar_changes_day", day)
+def _day(now):
+    return (now - dt.timedelta(hours=5)).date().isoformat()
+
+
+def pending_changes(now=None):
+    """The remembered changes, when the day's first conversation has not had them yet. Nothing is
+    forgotten here: told_changes() does that once the reply is stored."""
+    if db.get_setting("calendar_changes_day") == _day(now or dt.datetime.now()):
+        return []
+    return [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
+
+
+def told_changes(found, now=None):
+    """The reply with these changes was stored: forget exactly them and mark the day."""
+    with _changes_lock:
+        told = {(c["kind"], c["line"]) for c in found}
+        left = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)
+                and (c["kind"], c["line"]) not in told]
+        db.set_setting("calendar_changes", json.dumps(left, ensure_ascii=False))
+        db.set_setting("calendar_changes_day", _day(now or dt.datetime.now()))
+
+
+def changes_text(found):
+    """One line on the changes, or ""."""
     if not found:
         return ""
-    db.set_setting("calendar_changes", "[]")
     words = {"added": "が入った", "moved": "の日時が変わった", "removed": "がなくなった"}
     parts = [f"{c['line'].lstrip('・')}{words.get(c['kind'], 'が変わった')}" for c in found[:3]]
     more = f"（ほか {len(found) - 3} 件）" if len(found) > 3 else ""
@@ -192,23 +216,26 @@ def sync():
         today = dt.date.today()
         lo = dt.datetime.combine(today, dt.time()).astimezone().isoformat()
         hi = dt.datetime.combine(today + dt.timedelta(days=LONG_DAYS), dt.time()).astimezone().isoformat()
-        rows = []
+        rows, fetched = [], set()
         for cal in cals.values():
             token = None
             while True:
                 params = {"timeMin": lo, "timeMax": hi, "singleEvents": "true", "orderBy": "startTime", "maxResults": 2500}
                 data = _req("GET", f"/calendars/{_quote(cal['id'])}/events", {**params, **({"pageToken": token} if token else {})})
-                rows += [r for r in (_row(cal, ev, today) for ev in data.get("items", [])) if r]
+                items = data.get("items", [])
+                fetched |= {(cal["id"], ev.get("id")) for ev in items if ev.get("status") != "cancelled"}
+                rows += [r for r in (_row(cal, ev, today) for ev in items) if r]
                 token = data.get("nextPageToken")
                 if not token:
                     break
-        first_sync = not db.get_setting("calendar_sync")  # everything is new then: nothing to mention
+        # Everything is new on the first successful sync: nothing to mention (a failed one keeps nothing).
+        first_sync = "count" not in _json_setting("calendar_sync", {})
         with db.connect() as con:
             old = [dict(r) for r in con.execute("SELECT * FROM calendar_events")]
             con.execute("DELETE FROM calendar_events")
             con.executemany("INSERT OR REPLACE INTO calendar_events VALUES(?, ?, ?, ?, ?, ?, ?, ?)", rows)
         if not first_sync:
-            _remember_changes(changes_between(old, [dict(zip(COLUMNS, r)) for r in rows], today))
+            _remember_changes(changes_between(old, [dict(zip(COLUMNS, r)) for r in rows], today, fetched))
         db.set_setting("calendar_sync", json.dumps({"at": db.now(), "error": "", "count": len(rows)}))
         return len(rows)
 

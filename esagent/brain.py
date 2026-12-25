@@ -2598,11 +2598,14 @@ def _chat(text, cfg, message_id=None, via=None):
                 or db.get_setting('pending_feature') else memory_offer.candidate(text))
     if remember:
         reply = (reply or "").rstrip() + "\n" + memory_offer.line(remember)
-    if not late and intent in ("chat", "advise") and reply:
-        news = calendar_view.changes_line()  # big calendar changes, once in the day's first talk (#157)
-        if news:
-            reply = reply.rstrip() + "\n" + news
+    told = calendar_view.pending_changes() if not late and intent in ("chat", "advise") and reply else []
+    if told:  # big calendar changes, once in the day's first talk (#157)
+        reply = reply.rstrip() + "\n" + calendar_view.changes_text(told)
+        if speaker.spoken:
+            speaker.flush(reply)  # the reply was read while it streamed: read the added line too
     db.add_message("assistant", reply or "（返答なし）")
+    if told:
+        calendar_view.told_changes(told)  # only once the reply is stored
     if events:
         db.add_message("notice", "\n".join(events))
     if talk_offer:

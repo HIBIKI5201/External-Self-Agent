@@ -13,10 +13,14 @@ claims, no names that are not in the material); it is dropped, and the first ans
 was, when it fails them, takes longer than TIMEOUT seconds, or a new message or a cleared chat
 came meanwhile. Only its first sentence is read aloud.
 """
+import contextvars
 import logging
 import re
 import threading
+import time
 
+import conversation_jobs as jobs
+import conversation_state
 import db
 import llm
 import projects
@@ -74,9 +78,8 @@ Saved information:
         return None
     source = f"{text} {first} {info}".lower()
     errors = [e for e in brain._step_errors("最初の20分で" + note, source) if "最初の20分で" not in e]
-    quoted = re.findall(r"「([^「」]{1,80})」", note)
-    known = {t["title"] for t in db.list_tasks(include_done=True)}
-    if errors or any(q not in known and q.lower() not in source for q in quoted):
+    quoted = re.findall(r"「([^「」]{1,80})」", note)  # only names the model was given
+    if errors or any(q.lower() not in source for q in quoted):
         log.info("followup dropped: %s", "; ".join(errors) or "unknown name")
         return None
     return note
@@ -84,22 +87,34 @@ Saved information:
 
 def start(cfg, text, first, task_id, after_id):
     """Write the note in the background. after_id: the last user message it belongs to."""
+    deadline = time.monotonic() + TIMEOUT
+
     def run():
         try:
             task = db.get_task(task_id)
             if not task:
                 return
             note = compose(cfg, text, first, task)
-            if note is None or _last_user_id() != after_id:
-                return  # a new message, or the chat was cleared: the note is no longer wanted
-            db.add_message("assistant", f"（さっきの「{text[:24]}」への補足）\n{note}")
+            if note is None or time.monotonic() > deadline:
+                return
+            # The conversation lock is held while a message is taken in or answered, so the check and the
+            # write cannot be split by a new message.
+            if not conversation_state.lock.acquire(timeout=max(0.1, deadline - time.monotonic())):
+                return
+            try:
+                if _last_user_id() != after_id:
+                    return  # a new message, or the chat was cleared: the note is no longer wanted
+                db.add_message("assistant", f"（さっきの「{text[:24]}」への補足）\n{note}")
+            finally:
+                conversation_state.lock.release()
             m = _SENTENCE_RE.match(note)
             import voice
             voice.say(cfg, (m.group(0) if m else note)[:120], key=f"followup:{after_id}")
-        except llm.LLMError as e:
-            log.info("followup skipped: %s", e)
+        except (llm.LLMError, jobs.Stopped) as e:  # the request was corrected or cancelled meanwhile
+            log.info("followup skipped: %s", e.__class__.__name__)
         except Exception:
             log.exception("followup failed")
-    t = threading.Thread(target=run, name="followup", daemon=True)
+    ctx = contextvars.copy_context()  # the request's job: a cancel stops the note and its reading too
+    t = threading.Thread(target=ctx.run, args=(run,), name="followup", daemon=True)
     t.start()
     return t
