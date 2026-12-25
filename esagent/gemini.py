@@ -249,7 +249,9 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     """Run Gemini CLI and return an Ollama-shaped response dict for llm.py."""
     s = settings(cfg)
     exe = executable(cfg)
-    if not exe or BLOCKED:
+    if BLOCKED:
+        raise Unavailable("テスト中は Gemini を呼ばない設定です（tests/support.py）。")
+    if not exe:
         raise Unavailable("Gemini CLI が見つかりません。`gemini` コマンドをインストールしてログインしてください。")
     if not online():
         _down("Gemini に接続できません（オフライン）。ネット接続を確認してください。", int(s["retry_seconds"]), offline_hint=True)
