@@ -39,13 +39,14 @@ E.S. Agent（External Self Agent）は、この Windows PC に常駐するロー
 ## 常駐中のプロセスに変更を反映する
 
 ```powershell
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*ESAgent*server.py*' -or $_.CommandLine -like '*pet.py*' } |
+Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -like '*ESAgent*server.py*' -and $_.CommandLine -notlike '*mcp_server.py*') -or $_.CommandLine -like '*pet.py*' } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -Confirm:$false }
 Get-ChildItem C:\ESAgent -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force -Confirm:$false
 Start-Sleep 2; Start-ScheduledTask -TaskName ESAgent
 ```
 
 - 画面（`esagent/static/*`）だけの変更は再起動不要。チャット画面を再読み込みすれば反映される。
+- `mcp_server.py`（Claude から使う MCP サーバー）は止めない（止めるとそのセッションでつなぎ直しが要る）。
 - 黒猫はサーバーが起動する。タスクのジョブから外して起動しているので、サーバーだけ止めてもタスクは再起動できる。
 
 ## この環境での注意

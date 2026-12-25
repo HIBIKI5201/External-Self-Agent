@@ -49,7 +49,8 @@ def ollama_ready(cfg=None):
 
 def gemini_ready(cfg=None):
     cfg = cfg or db.load_config()
-    return gemini.executable(cfg) is not None and gemini.online()
+    # Tests never send the conversation to Google (BLOCKED above), so model tests are skipped, not failed.
+    return not gemini.BLOCKED and gemini.executable(cfg) is not None and gemini.online()
 
 
 def voicevox_ready(cfg=None):
