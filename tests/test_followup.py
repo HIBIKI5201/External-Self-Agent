@@ -92,6 +92,15 @@ def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
             last = db.add_message("user", "x")
             import time
             assert db.add_message_after(last, "assistant", "too late", time.monotonic() - 1) is None  # checked under the lock
+            # The deadline passes while another writer holds the database: still not stored.
+            import sqlite3, threading
+            holder = sqlite3.connect(db.DB_PATH, isolation_level=None, check_same_thread=False)
+            holder.execute("BEGIN IMMEDIATE")
+            threading.Timer(0.6, holder.rollback).start()
+            started = time.monotonic()
+            assert db.add_message_after(last, "assistant", "waited", started + 0.2) is None
+            assert time.monotonic() - started >= 0.5  # it did wait for the lock
+            holder.close()
             assert db.add_message_after(last, "assistant", "ok", time.monotonic() + 60)
             db.add_message("user", "y")
             assert db.add_message_after(last, "assistant", "late") is None
