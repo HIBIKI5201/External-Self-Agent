@@ -5,7 +5,7 @@
   "templateRules": [],
   "membership": [
     {
-      "pathPattern": "(^|/)(esagent/followup\\.py|tests/test_followup\\.py|tests/test_advice_targets\\.py|spec/test/advice-targets-69\\.md)$"
+      "pathPattern": "(^|/)(esagent/followup\\.py|tests/test_followup\\.py|tests/test_one_call_reply\\.py|tests/test_advice_targets\\.py|spec/test/advice-targets-69\\.md)$"
     },
     {
       "pathPattern": "(^|/)(tests/test_recall_scope\\.py|spec/test/recall-scope-75\\.md)$"

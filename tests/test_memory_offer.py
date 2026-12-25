@@ -13,8 +13,7 @@ import memory_offer  # noqa: E402
 
 def _talk(sb, text, reply="そうなんだ、いいね。"):
     with patch.object(brain, "_route", return_value=("chat", "", [])), \
-            patch.object(brain, "_respond", return_value=reply), \
-            patch.object(brain, "_respond_fast", return_value=reply):
+            patch.object(brain, "_respond", return_value=reply):
         return sb.chat(text)
 
 
