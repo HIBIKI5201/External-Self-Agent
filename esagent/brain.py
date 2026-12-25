@@ -85,6 +85,14 @@ ROUTER_SCHEMA = {
     "required": ["intent", "focus", "actions"],
 }
 
+# One call decides the task changes and writes the conversational reply (#390). "reply" comes last so it
+# can be streamed once intent and actions are known; it is used only for "chat" turns.
+TURN_SCHEMA = {
+    "type": "object",
+    "properties": {**ROUTER_SCHEMA["properties"], "reply": {"type": "string"}},
+    "required": ["intent", "focus", "actions", "reply"],
+}
+
 PERSONA = """You are "Es", the companion of E.S. Agent (External Self Agent). The name comes from Freud's "Es"
 (the id): the user's inner drive.
 You run locally on the user's Windows PC. The user is a Japanese student who makes games in Unity
@@ -140,20 +148,31 @@ def _task_line(t, notes=False):
     return line
 
 
-def _router_prompt(today):
+def _router_prompt(today, reply=False):
     notes = {p["name"]: p["description"].strip()[:60] for p in projects.described()}
     project_names = ", ".join(f"{p['name']} (= {notes[p['name']]})" if p["name"] in notes else p["name"]
                               for p in db.list_projects())
     task_lines = "\n".join(_task_line(t) for t in db.list_tasks()) or "(none)"
     friday = (today + dt.timedelta(days=(4 - today.weekday()) % 7)).isoformat()
 
-    def ex(intent, focus, actions=()):
+    def ex(intent, focus, actions=(), said=""):
         rows = [{"type": a[0], "task_id": a[1], "title": a[2], "project": a[3], "due": a[4], "notes": a[5]}
                 for a in actions]
-        return json.dumps({"intent": intent, "focus": focus, "actions": rows}, ensure_ascii=False)
+        shown = {"intent": intent, "focus": focus, "actions": rows}
+        if reply:
+            shown["reply"] = said
+        return json.dumps(shown, ensure_ascii=False)
 
-    return f"""You classify the user's message for a task assistant and decide task-list changes.
-You do NOT write the reply. Output JSON: {{"intent": ..., "focus": ..., "actions": [...]}}
+    if reply:
+        head = """Now decide, for the same message, the task-list changes, and write the reply.
+Output JSON with the keys in this order: {"intent": ..., "focus": ..., "actions": [...], "reply": ...}
+reply: when intent is "chat", your reply to the user, following "How to reply now" and the style above.
+For every other intent write "": the program checks and applies the changes and writes that reply itself."""
+    else:
+        head = """You classify the user's message for a task assistant and decide task-list changes.
+You do NOT write the reply. Output JSON: {"intent": ..., "focus": ..., "actions": [...]}"""
+
+    return f"""{head}
 
 intent:
 - "add": the user states a NEW concrete thing they must do (often with a deadline).
@@ -195,7 +214,7 @@ User: 就活系のタスクをしたい
 User: 今やるべきことを教えて
 {ex("advise", "")}
 User: GoogleTODOの内容を取ってきて
-{ex("chat", "")}
+{ex("chat", "", said="Google ToDo とは自動で同期しているから、取ってくる操作はいらないよ。もう全部ここに入っているね。")}
 User: SymphonyKillChordでジャンプが二段ジャンプにならないバグを直したい
 {ex("delegate", "SymphonyKillChord", [("delegate", 0, "二段ジャンプが出ないバグを修正", "SymphonyKillChord", "", "空中で再度ジャンプ入力しても二段目が出ない")])}
 User (after discussing "#9001 ノートA" and "#9002 ノートB"): それぞれ1週間ずつで締め切りを決めて
@@ -753,6 +772,8 @@ def _budget(cfg):
 
 
 def _route(cfg, text, today, history):
+    if _PROGRESS_ASK_RE.search(text) and not re.search(r"追加|登録", text):
+        return "summary", "", []  # the code writes the overview: no model call (#390)
     feedback = []
     context = _reference_context(text, history)
     literal = _literal_add(text)
@@ -762,6 +783,7 @@ def _route(cfg, text, today, history):
         # 「〇〇をタスクに入れてくれる？」: the model answered it as talk or proposed nothing to add (#178).
         if not literal or any(a.get("type") == "add_task" for a in result[2] if isinstance(a, dict)):
             return result
+        _DRAFT.set(None)
         action = {"type": "add_task", "task_id": 0, "title": literal[0], "project": literal[1], "due": "", "notes": ""}
         return ("add", result[1] or literal[1], [action]) if not _action_errors([action], text, context) else result
     for attempt in range(3):
@@ -808,20 +830,84 @@ def _without_titles(text):
     return text
 
 
+def _turn_prompt(today, text):
+    """The reply context (persona, memories, schedule, how to talk) followed by the task-list decision."""
+    return _responder_prompt(today, "chat", text, "", []) + "\n\n" + _router_prompt(today, reply=True)
+
+
+_INTENT_FIELD_RE = re.compile(r'"intent"\s*:\s*"(\w+)"')
+_EMPTY_ACTIONS_RE = re.compile(r'"actions"\s*:\s*\[\s*\]')
+_REPLY_FIELD_RE = re.compile(r'"reply"\s*:\s*"')
+
+
+def partial_json_string(raw, start):
+    """The JSON string value that begins at raw[start], decoded as far as it has arrived."""
+    out, i = [], start
+    escapes = {'n': '\n', 't': '\t', 'r': '', '"': '"', '\\': '\\', '/': '/', 'b': '', 'f': ''}
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '"':
+            break
+        if ch == '\\':
+            if i + 1 >= len(raw):
+                break
+            nxt = raw[i + 1]
+            if nxt == 'u':
+                if i + 6 > len(raw):
+                    break
+                try:
+                    out.append(chr(int(raw[i + 2:i + 6], 16)))
+                except ValueError:
+                    pass
+                i += 6
+                continue
+            out.append(escapes.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _draft_streamer(stream, text):
+    """Show and speak the "reply" field while the deciding call is still writing it, but only for plain
+    chat (intent "chat", no actions) that no literal 「〜をタスクに入れて」 will turn into an add."""
+    if _literal_add(text):
+        return None
+
+    def on_raw(raw):
+        intent = _INTENT_FIELD_RE.search(raw)
+        field = _REPLY_FIELD_RE.search(raw)
+        if not (intent and field) or intent.group(1) != "chat" or not _EMPTY_ACTIONS_RE.search(raw, 0, field.start()):
+            return
+        shown = partial_json_string(raw, field.end())
+        if shown.strip():
+            stream(shown)
+    return on_raw
+
+
 def _route_once(cfg, text, today, history, feedback):
-    """Stage 1: decide intent and task changes (JSON, no prose)."""
-    messages = [{"role": "system", "content": _router_prompt(today)}]
-    messages += conversation_context.augment(messages + feedback, text, cfg, history, int(_budget(cfg) * 0.75))
+    """One call: decide intent and task changes, and write the reply when it is only conversation (#390).
+
+    There is no separate small-talk check or second call for chat: the model's "reply" is kept as the
+    draft and used by _respond when the code agrees the turn is "chat". Task changes are still checked
+    and applied by the code, and their reply is still a template."""
+    _DRAFT.set(None)
+    messages = [{"role": "system", "content": _turn_prompt(today, text)}]
+    messages += conversation_context.augment(messages + feedback, text, cfg, history, _budget(cfg))
     messages.append({"role": "user", "content": text})
     messages += feedback
-    raw = llm.chat(cfg, messages, schema=ROUTER_SCHEMA, options={"temperature": 0.1},
-                   think=cfg.get("think_router", False), tier="fast")
+    stream = _STREAM.get()
+    raw = llm.chat(cfg, messages, schema=TURN_SCHEMA, options={"temperature": 0.3},
+                   think=cfg.get("think_router", False), tier="fast",
+                   on_text=_draft_streamer(stream, text) if stream else None)
     parsed = json.loads(raw)
     if not isinstance(parsed, dict) or parsed.get('intent') not in INTENTS or not isinstance(parsed.get('focus', ''), str):
         raise ValueError('invalid router shape')
     intent = parsed.get("intent") if parsed.get("intent") in INTENTS else "chat"
-    if _PROGRESS_ASK_RE.search(text) and not re.search(r"追加|登録", text):
-        return "summary", "", []
+    draft = parsed.get("reply") if isinstance(parsed.get("reply"), str) else ""
+    if intent == "chat" and draft.strip() and not parsed.get("actions"):
+        _DRAFT.set(draft.strip())  # only the model's own chat: a reply written for another intent is not reused
     talking = db.get_setting("chat_mode") == "talk"
     # 「資料の修正」 is a task name, not a request to fix something (#80).
     said = _without_titles(text)
@@ -948,6 +1034,9 @@ _FACT_VAGUE_DATE_RE = re.compile(r"来週|今週|再来週|週末|月末|来月|
 # shared progress state, so the flag stays with the code that sets it.
 _PHRASED = contextvars.ContextVar("phrased", default=False)
 _ADVISED = contextvars.ContextVar("advised", default=None)  # the task this message's advice recommended (#90)
+# The reply the deciding call already wrote for a "chat" turn (#390), and where to stream it while it arrives.
+_DRAFT = contextvars.ContextVar("draft", default=None)
+_STREAM = contextvars.ContextVar("stream", default=None)
 _FACT_REL_DAYS = {"今日": 0, "きょう": 0, "本日": 0, "明日": 1, "あした": 1, "あす": 1, "明後日": 2, "あさって": 2}
 
 
@@ -1248,64 +1337,6 @@ def _summary_reply(today):
     return "\n".join(lines)
 
 
-_FAST_PATH_BLOCK_RE = re.compile(
-    r"^/(?:deep|深く)|タスク|締切|締め切り|期限|追加|登録|完了|終わっ|済ませ|更新|変更|削除|消して|"
-    r"予定|カレンダー|リマインダー|アラーム|メール|gmail|ドライブ|drive|調べて|突合|比較|横断|"
-    r"引き継|任せ|claude|codex|gemini|繰り返し|毎日|毎週|何からやる|進捗",
-    re.I,
-)
-
-
-def _should_fast_path(text, history, via=None):
-    """Return True when small talk / light chat can skip Router and complete in 1 fast call (SPD-1)."""
-    raw = (text or "").strip()
-    if not raw:
-        return False
-    if _FAST_PATH_BLOCK_RE.search(raw):
-        return False
-    said = _without_titles(raw)
-    if _ACTION_HINT_RE.search(said):
-        return False
-    if _PROGRESS_ASK_RE.search(raw) or _ADVICE_RE.search(raw) or _ASK_NEXT_RE.search(raw):
-        return False
-    if _REMEMBER_RE.search(raw) or _OPERATION_ASK_RE.search(raw) or _REFERENCE_RE.search(raw):
-        return False
-    last_reply = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
-    if _YES_RE.search(raw) and _LIST_LINE_RE.search(last_reply):
-        return False
-    if _named_tasks(raw, db.list_tasks()):
-        return False
-    if write_guard.analyze(raw, db.list_tasks(include_done=True)).hold:
-        return False  # 「実行しないで」「迷っている」: the router path answers that nothing was changed (#67)
-    talking = db.get_setting("chat_mode", "work") == "talk"
-    if talking or _TALK_START_RE.search(raw):
-        return True
-    if _CONSULT_RE.search(raw) or _WISH_RE.search(raw):
-        return True
-    return len(raw) <= 120
-
-
-def _fast_responder_prompt(today, text):
-    """Lightweight prompt for fast-path small talk (omits full task list and schedule blocks)."""
-    memories = "\n".join(f"- {m['content']}" for m in db.list_memories()[:10]) or "(none)"
-    return f"""{PERSONA}
-
-Today is {today.isoformat()} ({WEEKDAYS[today.weekday()]}), now {dt.datetime.now():%H:%M}.
-
-Things the user asked you to remember:
-{memories}
-
-This is conversation, not task management. Talk like a friendly, curious companion:
-react to what the user said, share a short thought, and ask at most one follow-up question.
-Pick up one concrete detail from the user's latest message (a name, an event, a feeling) and respond to it.
-Sometimes a short reaction without a question is best. Do not close with a generic invitation such as
-「何でも話してね」「いつでも聞かせて」, and do not repeat a question or closing line from your earlier replies.
-Do not explain your own limits (sound, files, the web) unless the user asks about them.
-Stay on the user's topic; do not switch to another topic unless they ask.
-Do not suggest tasks unless the user asks about them.
-"""
-
-
 def _postprocess_chat_reply(reply, text, history, events, intent, evidence):
     reply = _MODE_CLAIM_RE.sub("", reply).strip()
     if _TALK_START_RE.search(text) and db.get_setting("chat_mode", "work") == "work":
@@ -1343,39 +1374,6 @@ def _make_stream_callback(evidence, speaker):
     return _on_text
 
 
-def _respond_fast(cfg, text, today, history, speaker=None):
-    """1-call fast path for small talk and light chat (SPD-1)."""
-    conversation_state.stage("返事を考え中")
-    messages = [{"role": "system", "content": _fast_responder_prompt(today, text)}]
-    messages += conversation_context.augment(messages, text, cfg, history, min(_budget(cfg), 2000))
-    line = utterances.answered_line(conversation_state.message_id()) if conversation_state.message_id() else None
-    if line:
-        messages.append({"role": "system", "content":
-                         f"利用者の今の発言は、直前に Es が自分から言った「{line['content']}」への返事の可能性が高い。"
-                         "その言葉への返事として受け止めて答える。"})
-    evidence = _recall_evidence(text)
-    if evidence:
-        messages = [{"role": "system", "content": "Quote the following user statement verbatim as your answer. Output only this statement; do not substitute other attributes:\n" + evidence[0]}]
-    messages.append({"role": "user", "content": text})
-    on_text = _make_stream_callback(evidence, speaker)
-    reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=on_text, tier="fast").strip()
-    if evidence and reply != evidence[0]:
-        reply = '以前の発言では「' + evidence[0] + '」と聞いているよ。'
-    if not evidence:
-        said = [m["content"] for m in history[-40:] if m["role"] == "es" and m.get("source")]
-        reply, echoed = strip_context_echo(reply, said)
-        if echoed:
-            messages.insert(-1, {"role": "system", "content": ECHO_RETRY_NOTE})
-            reply, echoed = strip_context_echo(
-                llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, tier="fast").strip(), said)
-            if echoed:
-                reply = ECHO_FALLBACK
-    reply = _postprocess_chat_reply(reply, text, history, [], "chat", evidence)
-    if speaker is not None and not evidence:
-        speaker.flush(reply)
-    return reply
-
-
 def _respond(cfg, text, today, history, intent, focus, events, touched, speaker=None):
     """Stage 2: the reply. Templates after task changes, code-picked advice, the model for chat."""
     if intent in ACTION_INTENTS:
@@ -1398,7 +1396,11 @@ def _respond(cfg, text, today, history, intent, focus, events, touched, speaker=
         messages = [{"role": "system", "content": "Quote the following user statement verbatim as your answer. Output only this statement; do not substitute other attributes:\n" + evidence[0]}]
     messages.append({"role": "user", "content": text})
     on_text = _make_stream_callback(evidence, speaker)
-    reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=on_text, tier="fast").strip()
+    draft = _DRAFT.get() if intent == "chat" and not evidence else None
+    if draft:  # the deciding call already wrote it (#390): no second call
+        reply = draft
+    else:
+        reply = llm.chat(cfg, messages, options={"temperature": 0.6, "num_predict": 400}, on_text=on_text, tier="fast").strip()
     if evidence and reply != evidence[0]:
         reply = '以前の発言では「' + evidence[0] + '」と聞いているよ。'
     if not evidence:
@@ -2542,6 +2544,8 @@ def _say_fixed(name, hit):
 def _chat(text, cfg, message_id=None, via=None):
     today = dt.date.today()
     _ADVISED.set(None)
+    _DRAFT.set(None)
+    _STREAM.set(None)
     # "es": what Es said by herself (the cat, timer notices…), so a reply to it is understood (#139).
     history = db.recent_messages(80, roles=("user", "assistant", "notice", "es"), before=message_id)
     annotated = annotate_dates(text, today)
@@ -2561,15 +2565,13 @@ def _chat(text, cfg, message_id=None, via=None):
         if _REMEMBER_RE.search(text) and not _ACTION_HINT_RE.search(text):
             conversation_state.stage("覚えています")
             reply, intent, events, handoffs = _remember(cfg, text, history), "remember", [], []
-        elif _should_fast_path(text, history, via=via):
-            conversation_state.set_detail(_INTENT_LABELS["chat"])
-            intent, events, handoffs = "chat", [], []
-            reply = _respond_fast(cfg, annotated, today, history, speaker=speaker)
         else:
             route_text = annotated
             last_reply = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
             if _YES_RE.search(text.strip()) and _LIST_LINE_RE.search(last_reply):
                 route_text += "\n(これはあなたの直前の提案への同意です)"
+            if not _recall_evidence(annotated):  # a recalled statement is quoted, not drafted
+                _STREAM.set(_make_stream_callback(None, speaker))
             intent, focus, actions = _route(cfg, route_text, today, history)
             conversation_state.set_detail(_describe(intent, focus, actions))
             conversation_state.stage("タスクを更新中" if actions else "返事を考え中")

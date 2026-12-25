@@ -303,7 +303,8 @@ def request(cfg, body, timeout=None, on_text=None, cancel_check=None):
     text = ""
     stats = {}
     stream_error = None
-    stream_visible = on_text is not None and not schema and not tools
+    # A schema reply streams its raw JSON; the caller picks out the part to show (brain._draft_streamer, #390).
+    stream_visible = on_text is not None and not tools
 
     try:
         try:

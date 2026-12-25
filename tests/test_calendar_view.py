@@ -180,7 +180,6 @@ def test_big_changes_are_said_once_in_the_days_first_talk():
         events[:] = [e for e in events if e["id"] != "d"]  # 遠い連休 removed
         calendar_view.sync()
         with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
-                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
                 patch.object(brain_mod(), "_respond", return_value="おはよう。"):
             first = sb.chat("おはよう")["reply"]
             again = sb.chat("ねえ")["reply"]
@@ -260,7 +259,6 @@ def test_changes_stay_when_the_reply_is_cancelled():
                 raise conversation_jobs.Stopped()
             return real(role, *args, **kwargs)
         with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
-                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
                 patch.object(brain_mod(), "_respond", return_value="おはよう。"):
             with patch.object(db, "add_message", side_effect=stop_on_reply):
                 try:
