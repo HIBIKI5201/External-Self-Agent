@@ -26,6 +26,7 @@ import task_apply
 import task_context
 import write_guard
 import day_prompt
+import followup
 import conversation_context
 import conversation_game
 import conversation_state
@@ -932,6 +933,7 @@ _FACT_VAGUE_DATE_RE = re.compile(r"来週|今週|再来週|週末|月末|来月|
 # Whether the reply to the current message is the model's checked wording (#142). Kept here, not in
 # shared progress state, so the flag stays with the code that sets it.
 _PHRASED = contextvars.ContextVar("phrased", default=False)
+_ADVISED = contextvars.ContextVar("advised", default=None)  # the task this message's advice recommended (#90)
 _FACT_REL_DAYS = {"今日": 0, "きょう": 0, "本日": 0, "明日": 1, "あした": 1, "あす": 1, "明後日": 2, "あさって": 2}
 
 
@@ -1193,6 +1195,7 @@ def _advice_reply(cfg, text, today, focus):
         return "今は手をつけるべきタスクがありません。新しくやりたいことがあれば教えてください。"
     top = cands[0]
     db.set_setting("last_advice", str(top["id"]))
+    _ADVISED.set(top["id"])
     if top["due"]:
         days = (dt.date.fromisoformat(top["due"]) - today).days
         reason = ("締切を過ぎているので、まずここを片付けましょう。" if days < 0 else
@@ -2511,6 +2514,7 @@ def _say_fixed(name, hit):
 
 def _chat(text, cfg, message_id=None, via=None):
     today = dt.date.today()
+    _ADVISED.set(None)
     # "es": what Es said by herself (the cat, timer notices…), so a reply to it is understood (#139).
     history = db.recent_messages(80, roles=("user", "assistant", "notice", "es"), before=message_id)
     annotated = annotate_dates(text, today)
@@ -2602,7 +2606,15 @@ def _chat(text, cfg, message_id=None, via=None):
     elif remember:
         choices.publish('memory', {'content': remember})
         memory_offer.offered()
+    advised = _ADVISED.get()
+    if advised and not late and followup.wanted(text, intent):
+        followup.start(cfg, text, reply or "", advised, message_id)  # one fuller note afterwards (#90)
+        out_followup = True
+    else:
+        out_followup = False
     out = {"reply": reply, "events": events, "handoffs": handoffs, "intent": intent}
+    if out_followup:
+        out["followup"] = True
     if speaker.spoken:
         out["spoken"] = True
     return out

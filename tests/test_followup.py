@@ -1,0 +1,74 @@
+"""A short answer first, one fuller note afterwards, for advice that asked for depth (#90)."""
+from unittest.mock import patch
+
+import brain
+import db
+import followup
+import llm
+from support import Sandbox
+
+Q = "レポートの進め方、詳しく教えて"
+
+
+def test_depth_words_or_long_questions_only_and_never_small_talk():
+    assert followup.wanted("何からやる？詳しく", "advise")
+    assert followup.wanted("あ" * 80, "advise")
+    assert not followup.wanted("何からやる？", "advise")
+    assert not followup.wanted("詳しく教えて", "chat")
+
+
+def test_note_is_added_once_from_the_saved_values_and_spoken_first_sentence():
+    with Sandbox(copy_real=False) as sb:
+        t = db.add_task("レポートを書く", due="2099-01-10", notes="参考文献は図書館の3冊")
+        spoken, prompts = [], []
+
+        def fake_chat(cfg, messages, **kw):
+            prompts.append(messages[0]["content"])
+            if "follow-up" in messages[0]["content"]:
+                return "メモにある図書館の3冊から、使う章を先に決めておくと楽だよ。締切は2099-01-10だね。"
+            return "最初の20分で、メモの3点を箇条書きにしよう。"
+        threads = []
+        real_start = followup.start
+        with patch.object(brain, "_route", return_value=("advise", "", [])), patch.object(llm, "chat", fake_chat), \
+                patch.object(followup, "start", lambda *a: threads.append(real_start(*a))), \
+                patch("voice.say", lambda cfg, text, key=None, **kw: spoken.append(text)):
+            r = sb.chat(Q)
+            for th in threads:
+                th.join(5)
+        assert r.get("followup") and len(threads) == 1, r
+        last = db.recent_messages(5)[-1]
+        assert last["role"] == "assistant" and last["content"].startswith("（さっきの「" + Q[:24]), last
+        assert "図書館の3冊" in last["content"]
+        assert spoken == ["メモにある図書館の3冊から、使う章を先に決めておくと楽だよ。"], spoken
+        note_prompt = next(p for p in prompts if "follow-up" in p)
+        assert "参考文献は図書館の3冊" in note_prompt and "2099-01-10" in note_prompt
+        assert db.get_task(t["id"])["status"] == "todo"
+
+
+def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
+    with Sandbox(copy_real=False) as sb:
+        db.add_task("レポートを書く", notes="参考文献は図書館の3冊")
+        notes = iter(["「企画書を提出」を追加しました。", "Notion で整理しよう。", "なし", "メモの3冊を先に読もう。"])
+        threads = []
+        real_start = followup.start
+
+        def fake_chat(cfg, messages, **kw):
+            if "follow-up" in messages[0]["content"]:
+                return next(notes)
+            return "最初の20分で、メモの3点を箇条書きにしよう。"
+        with patch.object(brain, "_route", return_value=("advise", "", [])), patch.object(llm, "chat", fake_chat), \
+                patch.object(followup, "start", lambda *a: threads.append(real_start(*a))), \
+                patch("voice.say", lambda *a, **k: None):
+            r = sb.chat("何からやる？")
+            assert not r.get("followup") and not threads
+            for _ in range(3):  # an operation claim, an unknown tool name, nothing to add: dropped
+                before = len(db.recent_messages(50))
+                sb.chat(Q)
+                threads[-1].join(5)
+                assert len(db.recent_messages(50)) == before + 2  # only the question and the first answer
+            # A new message came while the note was being written: dropped.
+            with patch.object(followup, "_last_user_id", lambda: -1):
+                before = len(db.recent_messages(50))
+                sb.chat(Q)
+                threads[-1].join(5)
+                assert len(db.recent_messages(50)) == before + 2
