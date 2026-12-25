@@ -139,6 +139,7 @@ TOOLS = [
         {"project": {"type": "string", "description": "絞り込むプロジェクト名（任意）"}}),
     _fn("recently_done", "最近完了したタスク", {"limit": {"type": "integer"}}),
     _fn("get_task", "タスク1件の詳細とメモ", {"task_id": {"type": "integer"}}, ["task_id"]),
+    _fn("stale_tasks", "締切のない未完了タスクのうち、14 日以上動きがないもの（長い順に最大 3 件、日数つき）"),
     _fn("add_task", "タスクを追加する",
         {"title": {"type": "string"}, "project": {"type": "string"},
          "due": {"type": "string", "description": "YYYY-MM-DD。なければ空"},
@@ -158,7 +159,7 @@ TOOLS = [
 
 
 TOOL_NAMES = {t["function"]["name"] for t in TOOLS}
-READ_TOOLS = {"list_tasks", "recently_done", "get_task"}
+READ_TOOLS = {"list_tasks", "recently_done", "get_task", "stale_tasks"}
 DEFAULT_TOOLS = READ_TOOLS | {"offer_focus"}  # a skill without `tools:` only reads (#94)
 # Tools that change something, and the write_guard field each argument touches.
 WRITES = {"add_task": {}, "update_task": {"title": "title", "due": "due", "notes_append": "notes"},
@@ -327,6 +328,13 @@ class _Run:
         return head + ("\n最近の完了:\n" + "\n".join(
             f"#{t['id']} {t['title']} (完了 {(t['done_at'] or t['updated_at'])[:10]})" for t in recent) if recent else "")
 
+    def t_stale_tasks(self):
+        # Code picks the tasks and counts the days (#307); the model only mentions one.
+        import daily_os
+        stale = daily_os.stale_tasks()
+        return "\n".join(f"#{t['id']} {t['title']}: {t['idle_days']} 日そのまま" for t in stale) \
+            or "(14 日以上動きのないタスクはない)"
+
     def t_get_task(self, task_id):
         t = db.get_task(int(task_id))
         if t and t["read_only"]:
@@ -406,7 +414,7 @@ class _Run:
         return "集中タイマーを開始します"
 
 
-_TOOL_LABELS = {"list_tasks": "タスクを確認中", "recently_done": "終わったことを確認中", "get_task": "タスクを読んでいる",
+_TOOL_LABELS = {"stale_tasks": "止まっているタスクを確認中", "list_tasks": "タスクを確認中", "recently_done": "終わったことを確認中", "get_task": "タスクを読んでいる",
                 "add_task": "タスクを追加中", "update_task": "タスクを更新中", "complete_task": "完了にしている",
                 "hand_to_claude": "Claude Code への引き継ぎを準備中", "offer_focus": "提案を準備中", "remember": "覚えている", "start_focus": "タイマーを準備中"}
 
