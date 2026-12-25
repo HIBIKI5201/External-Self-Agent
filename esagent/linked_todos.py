@@ -27,6 +27,7 @@ HEADER = "{label} から（読み取りのみ。完了はリポジトリ側で�
 log = logging.getLogger("esagent.linked")
 _lock = threading.Lock()
 _seen = {}  # (source name, file) -> (mtime, size) of the file last read successfully
+_failed = {}  # (source name, file) -> (mtime, size or None, error) of the last failed read (#354)
 
 def sources(cfg):
     return [s for s in cfg.get("linked_todos", []) if s.get("name") and s.get("file") and s.get("project")]
@@ -60,7 +61,9 @@ def _parse_items(text):
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        raise SourceError("broken", f"TOML として読めません（{e}）")
+        # A CR without LF (old Mac line ends, or one pasted into a string) is not a line end in TOML (#354).
+        hint = "。改行が CR だけの行があります（LF か CRLF にしてください）" if re.search(r"\r(?!\n)", text) else ""
+        raise SourceError("broken", f"TOML として読めません（{e}{hint}）")
     items = data.get("items")
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         raise SourceError("format", "[[items]] の一覧がない、知らない形式です")
@@ -477,18 +480,27 @@ def sync_source(src, force=False):
         stamp = (st.st_mtime_ns, st.st_size)
     except OSError:
         stamp = None
-    if not force and stamp is not None and _seen.get((src["name"], path)) == stamp:
+    key = (src["name"], path)
+    if not force and stamp is not None and _seen.get(key) == stamp:
         return None
+    failed = _failed.get(key)
+    if not force and stamp is not None and failed is not None and failed[0] == stamp:
+        return None  # the same broken file as last time: nothing new to read, log or show (#354)
     checked = dt.datetime.now().isoformat(timespec="seconds")
     try:
         items = read_items(path)
     except SourceError as e:
-        _seen.pop((src["name"], path), None)
+        _seen.pop(key, None)
+        _failed[key] = (stamp, str(e))
+        if failed is not None and failed[1] == str(e):
+            return None if not force else {"state": e.state, "error": str(e)}  # e.g. still missing: said once
         _set_status(src["name"], state=e.state, checked_at=checked, error=str(e))
         log.warning("linked todo %s: %s", src["name"], e)
         return {"state": e.state, "error": str(e)}
+    if _failed.pop(key, None) is not None:
+        log.info("linked todo %s: readable again", src["name"])
     stats = _apply(src, items)
-    _seen[(src["name"], path)] = stamp
+    _seen[key] = stamp
     _set_status(src["name"], state="ok", checked_at=checked, error="",
                 open=sum(1 for i in items if not i["done"]), total=len(items))
     if any(stats.values()):
