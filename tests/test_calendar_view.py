@@ -163,3 +163,110 @@ def test_requests_and_own_plans_are_not_schedule_questions():
                      "金曜の予定教えて", "明日出かける予定あったっけ？", "明日の予定ですが、何かありますか？",
                      "明日の予定なんですけど、何がある？", "明日の予定だけど、何かある？"):
             assert calendar_view.answer(text), text
+
+
+def test_big_changes_are_said_once_in_the_days_first_talk():
+    """#157 decision 5: new, moved and removed big events; nothing on the first sync or for short ones."""
+    google = FakeGoogle()
+    with Sandbox(copy_real=False) as sb, connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        calendar_view.sync()
+        assert calendar_view.pending_changes() == []  # the first sync is not news
+        events = google.events["me@example.com"]
+        events.append({"id": "n1", "summary": "合宿", "start": day(10), "end": day(12)})
+        events.append({"id": "n2", "summary": "短い電話", "start": day(2, 9), "end": day(2, 10)})
+        events.append({"id": "n3", "summary": "発表会", "start": day(3, 13), "end": day(3, 17)})
+        next(e for e in events if e["id"] == "b")["start"] = day(6)  # 旅行 moved
+        events[:] = [e for e in events if e["id"] != "d"]  # 遠い連休 removed
+        calendar_view.sync()
+        with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
+                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
+                patch.object(brain_mod(), "_respond", return_value="おはよう。"):
+            first = sb.chat("おはよう")["reply"]
+            again = sb.chat("ねえ")["reply"]
+        assert "そういえば、カレンダーで" in first and "合宿が入った" in first, first
+        assert "旅行の日時が変わった" in first and "ほか 1 件" in first, first
+        assert "短い電話" not in first
+        assert "そういえば" not in again  # once a day
+        line = calendar_view.changes_between(
+            [], [{"cal_id": "c", "event_id": "e", "title": "x", "start": (TODAY - dt.timedelta(days=1)).isoformat(),
+                  "end": TODAY.isoformat(), "all_day": 1}], TODAY)
+        assert line == []  # past events are not news
+
+
+def brain_mod():
+    import brain
+    return brain
+
+
+def _ev(key, start, end, all_day=0, title="予定"):
+    return {"cal_id": "c", "event_id": key, "title": title, "start": start, "end": end, "all_day": all_day}
+
+
+def test_shrunk_moved_out_of_range_and_failed_first_sync_cases():
+    """Review of #157: a big event made short is a change; one moved past the kept range is not removed;
+    a failed first sync does not make every event news."""
+    d = (TODAY + dt.timedelta(days=10)).isoformat()
+    big, short = _ev("a", d + "T09:00", d + "T12:00"), _ev("a", d + "T09:00", d + "T10:00")
+    assert [c["kind"] for c in calendar_view.changes_between([big], [short], TODAY)] == ["moved"]
+    assert calendar_view.changes_between([big], [], TODAY, fetched={("c", "a")}) == []  # moved out of range
+    assert [c["kind"] for c in calendar_view.changes_between([big], [], TODAY)] == ["removed"]
+    google = FakeGoogle()
+    with Sandbox(copy_real=False), connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        db.set_setting("calendar_sync", json.dumps({"at": db.now(), "error": "offline"}))
+        calendar_view.sync()
+        assert calendar_view.pending_changes() == []
+
+
+def test_changes_are_kept_when_the_reply_is_not_stored():
+    """Review of #157: taken only once the reply is stored; a change added meanwhile stays."""
+    with Sandbox(copy_real=False):
+        a = {"kind": "added", "title": "合宿", "line": "・1/10（土） 〜1/12 合宿"}
+        b = {"kind": "added", "title": "発表会", "line": "・1/3（土） 13:00 発表会"}
+        calendar_view._remember_changes([a])
+        found = calendar_view.pending_changes()
+        assert found == [a]
+        calendar_view._remember_changes([b])  # the sync adds while the reply is written
+        assert calendar_view.pending_changes() == [a, b]  # nothing taken before the reply is stored
+        calendar_view.told_changes(found)
+        assert calendar_view.pending_changes() == []  # told today
+        assert json.loads(db.get_setting("calendar_changes")) == [b]  # kept for the next day
+
+
+def test_an_error_after_a_good_sync_keeps_changes_coming():
+    """Review of #157: success, then an error, then recovery still compares with the kept events."""
+    google = FakeGoogle()
+    with Sandbox(copy_real=False), connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        calendar_view.sync()
+        calendar_view._record_error(calendar_view.CalendarError("offline"))
+        assert json.loads(db.get_setting("calendar_sync"))["error"] == "offline"
+        google.events["me@example.com"].append({"id": "n1", "summary": "合宿", "start": day(10), "end": day(12)})
+        calendar_view.sync()
+        assert [c["title"] for c in calendar_view.pending_changes()] == ["合宿"]
+
+
+def test_changes_stay_when_the_reply_is_cancelled():
+    """Review of #157: a request stopped while its reply is stored leaves the changes for the next talk."""
+    import conversation_jobs
+    a = {"kind": "added", "title": "合宿", "line": "・1/10（土） 〜1/12 合宿"}
+    with Sandbox(copy_real=False) as sb:
+        calendar_view._remember_changes([a])
+        real = db.add_message
+
+        def stop_on_reply(role, *args, **kwargs):
+            if role == "assistant":
+                raise conversation_jobs.Stopped()
+            return real(role, *args, **kwargs)
+        with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
+                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
+                patch.object(brain_mod(), "_respond", return_value="おはよう。"):
+            with patch.object(db, "add_message", side_effect=stop_on_reply):
+                try:
+                    sb.chat("おはよう")
+                except conversation_jobs.Stopped:
+                    pass
+            assert calendar_view.pending_changes() == [a]
+            assert "合宿が入った" in sb.chat("ねえ")["reply"]
+        assert calendar_view.pending_changes() == []
