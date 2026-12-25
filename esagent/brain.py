@@ -25,6 +25,7 @@ import choices
 import task_apply
 import task_context
 import write_guard
+import day_prompt
 import conversation_context
 import conversation_game
 import conversation_state
@@ -1905,6 +1906,15 @@ def _choice_reply(selected, cfg, message_id=None):
         return {'reply': reply, 'events': [], 'handoffs': [], 'ui': {}, 'intent': 'proposal'}
     if kind == 'stale':
         reply = 'いま有効な提案を特定できなかったよ。現在の提案のボタンか、やりたいことを言葉で教えてね。何も変更していないよ。'
+    elif kind == 'day_prompt' and payload.get('kind') in day_prompt.KINDS:  # #308
+        reply, ask_resume = day_prompt.answer(payload['kind'], value, cfg)
+        if ask_resume:
+            db.add_message('assistant', reply)
+            choices.publish('day_prompt_resume', payload)
+            return {'reply': reply, 'events': [], 'handoffs': [], 'ui': {}, 'intent': 'proposal'}
+    elif kind == 'day_prompt_resume' and payload.get('kind') in day_prompt.KINDS:
+        reply = day_prompt.resume(payload['kind'], cfg) if value == 'accept' else \
+            'わかった、止めたままにしておくね。管理画面の「コンパニオン」からいつでも戻せるよ。'
     elif value == 'cancel':
         task_context.clear()
         if kind == 'memory' and isinstance(payload.get('content'), str):

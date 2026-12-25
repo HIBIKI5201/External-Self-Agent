@@ -76,17 +76,53 @@ def _done_today(today):
     return [dict(r) for r in rows]
 
 
+STALE_DAYS = 14
+STALE_LIMIT = 3
+
+
+def stale_tasks(today=None, days=STALE_DAYS, limit=STALE_LIMIT):
+    """Unfinished tasks nothing has happened to for `days` days, longest first, with the count (#307).
+
+    Only tasks without a due date (those have their own warnings), not repeating and not read from a
+    file. The last activity is the newest of: added, changed (a sync with no change does not move
+    updated_at), and the end of a focus session on it. Decided by code; the model only words it."""
+    today = today or dt.date.today()
+    tasks = [t for t in db.list_tasks() if t["status"] in ("todo", "doing") and not t.get("due")
+             and not t.get("repeat") and not t.get("read_only")]
+    if not tasks:
+        return []
+    with db.connect() as con:
+        focus = {}
+        if _table_exists(con, "focus_log"):
+            focus = {r[0]: r[1] for r in con.execute(
+                "SELECT task_id, MAX(ended_at) FROM focus_log WHERE task_id IS NOT NULL GROUP BY task_id")}
+    out = []
+    for t in tasks:
+        last = max(x for x in (t.get("created_at"), t.get("updated_at"), focus.get(t["id"])) if x)
+        try:
+            idle = (today - dt.date.fromisoformat(last[:10])).days
+        except ValueError:
+            continue
+        if idle >= days:
+            out.append({**t, "idle_days": idle})
+    out.sort(key=lambda t: (-t["idle_days"], t["id"]))
+    return out[:limit]
+
+
+def stale_lines(stale):
+    return [f"  - #{t['id']} {t['title']}（{t['idle_days']} 日そのまま）" for t in stale]
+
+
 def morning_brief(today=None):
     """Structured morning briefing data + formatted Japanese summary."""
     today = today or dt.date.today()
     today_s = today.isoformat()
     soon_s = (today + dt.timedelta(days=3)).isoformat()
-    stale_cutoff = (today - dt.timedelta(days=14)).isoformat()
 
     tasks = db.list_tasks()
     overdue = [t for t in tasks if t.get("due") and t["due"] < today_s]
     due_soon = [t for t in tasks if t.get("due") and today_s <= t["due"] <= soon_s]
-    stale = [t for t in tasks if (t.get("updated_at") or "")[:10] <= stale_cutoff and not t.get("read_only")][:3]
+    stale = stale_tasks(today)
     events_today = _events_for_days(today, days=1)
     mails = _unread_mails(limit=5)
     rems = _pending_reminders_today(today)
@@ -129,9 +165,8 @@ def morning_brief(today=None):
             lines.append(f"  - #{h['task_id']} {h['task_title']}（{st}）")
 
     if stale:
-        lines.append(f"\n🕸 14日以上動きがないタスク（見直し候補）:")
-        for t in stale:
-            lines.append(f"  - #{t['id']} {t['title']}")
+        lines.append(f"\n🕸 {STALE_DAYS}日以上動きがないタスク（見直し候補）:")
+        lines += stale_lines(stale)
 
     return {
         "date": today_s,
@@ -159,6 +194,7 @@ def evening_review(today=None):
     open_tasks = db.list_tasks()
     upcoming = [t for t in open_tasks if t.get("due") and tomorrow.isoformat() <= t["due"] <= soon_s]
     handoffs = db.list_handoffs()
+    stale = stale_tasks(today)
 
     lines = [f"【夜の振り返り {today_s}】"]
     lines.append(f"- 今日完了したタスク: {len(done)}件")
@@ -180,6 +216,10 @@ def evening_review(today=None):
     if handoffs:
         lines.append(f"\n🤖 残っている AI 引き継ぎ: {len(handoffs)}件")
 
+    if stale:
+        lines.append(f"\n🕸 {STALE_DAYS}日以上動きがないタスク（見直し候補）:")
+        lines += stale_lines(stale)
+
     text = "\n".join(lines)
     return {
         "date": today_s,
@@ -188,6 +228,7 @@ def evening_review(today=None):
         "tomorrow_events": tomorrow_events,
         "upcoming_tasks": upcoming,
         "handoffs": handoffs,
+        "stale_tasks": stale,
         "text": text,
     }
 

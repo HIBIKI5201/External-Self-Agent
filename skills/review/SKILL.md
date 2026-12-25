@@ -3,7 +3,7 @@ name: review
 description: 一日の振り返り。できたことを確かめて明日の一歩を決める
 argument-hint: [今日の感想]
 save-args: memory
-tools: recently_done, list_tasks, get_task, offer_focus
+tools: recently_done, list_tasks, get_task, stale_tasks, offer_focus
 ---
 （引数の感想は save-args: memory により自動で保存済み。自分では保存しない）
 1. recently_done を呼ぶ。先頭の「今日完了したタスク」の件数と名前をそのまま使う（自分で数え直したり、日付で選び直したりしない）。
@@ -11,3 +11,4 @@ tools: recently_done, list_tasks, get_task, offer_focus
 3. 今日できたことを、タスク名を出して具体的にねぎらう。何も終わっていなければ、責めずに休むことも大事だと伝える。
 4. 明日の最初の一歩を、未完了タスクの中から1つだけ提案する（15〜30分でできること）。
 5. 引数に感想があれば、それに一言だけ反応する。
+6. stale_tasks を呼ぶ。結果にタスクがあれば、最後に先頭の1件だけ「〇〇は〇日そのままだけど、どうする？」と、結果に書かれた名前と日数のまま聞く。タスクは変えない。結果が「ない」なら何も言わない。

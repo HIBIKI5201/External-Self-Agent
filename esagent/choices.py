@@ -62,12 +62,19 @@ def publish(kind, payload=None):
     elif kind == 'project_add':  # #115: the project of a new task
         options = [{'value': f'p:{i}', 'label': f'{name}に入れる'} for i, name in enumerate(payload['projects'])]
         options.append({'value': 'none', 'label': '未分類で追加'})
+    elif kind == 'day_prompt':  # #308: Es offers /morning or /review by herself
+        import day_prompt
+        offer_kind = day_prompt.KINDS[payload['kind']]
+        options = [{'value': 'accept', 'label': offer_kind['accept']}, {'value': 'cancel', 'label': 'あとで'}]
+    elif kind == 'day_prompt_resume':  # #308: asked once after three 「あとで」
+        options = [{'value': 'accept', 'label': 'また声をかけて'}, {'value': 'cancel', 'label': '止めたままでいい'}]
     elif kind == 'repeat_add':  # #135: the period of a new weekly/daily task
         options = [{'value': 'accept', 'label': recurring.describe(payload['rule']) + 'で追加'}] if payload.get('rule') else []
         options.append({'value': 'plain', 'label': '繰り返しなしで追加'})
     else:
         raise ValueError('unsupported offer')
-    options.append({'value': 'cancel', 'label': '今回はやめる'})
+    if not any(o['value'] == 'cancel' for o in options):
+        options.append({'value': 'cancel', 'label': '今回はやめる'})
     offer = {'id': secrets.token_hex(16), 'message_id': _last_reply(),
              'kind': kind, 'payload': payload or {}, 'options': options}
     db.set_setting('active_offer', json.dumps(offer, ensure_ascii=False))

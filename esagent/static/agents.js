@@ -70,7 +70,10 @@
   function start() {
     if (typeof EventSource === "function") {
       source = new EventSource("/api/agents/stream");
-      source.onmessage = (e) => { try { last = JSON.parse(e.data); paint(); } catch (err) { /* ignore a broken line */ } };
+      source.onmessage = (e) => {
+        try { last = JSON.parse(e.data); paint(); } catch (err) { /* ignore a broken line */ }
+        fetchResources(); // a lock taken or released with the session (#363)
+      };
       source.onerror = () => {
         // The browser reconnects by itself; meanwhile, keep the panel fresh by polling.
         if (!poll) poll = setInterval(fetchOnce, 10000);
@@ -202,6 +205,8 @@
       start(); fetchResources(); fetchMcpTasks();
     }
     setInterval(fetchMcpTasks, 15000);
+    // Locks and queues are changed by other processes (agent_cli, hooks) without a hub event (#363).
+    setInterval(fetchResources, 10000);
   }
   if (typeof window !== "undefined") window.EsAgents = { renderAgents, renderResources, renderMcpTasks, elapsed };
 })();

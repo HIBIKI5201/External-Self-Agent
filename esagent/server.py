@@ -39,6 +39,7 @@ import events  # noqa: E402
 import media  # noqa: E402
 import pomodoro  # noqa: E402
 import profile  # noqa: E402
+import day_prompt  # noqa: E402
 import timer_chat  # noqa: E402
 import projects  # noqa: E402
 import project_setup  # noqa: E402
@@ -992,6 +993,16 @@ def _pending_loop():
             _loop_failed(e, "answering waiting messages")
 
 
+def _day_prompt_loop():
+    """Es offers the morning plan and the evening review by herself (#308)."""
+    while True:
+        time.sleep(30)
+        try:
+            day_prompt.tick(CFG)
+        except Exception as e:
+            _loop_failed(e, "day prompt")
+
+
 def _reminder_loop():
     while True:
         try:
@@ -1060,8 +1071,9 @@ def _speech_transcript(text):
     def run():
         try:
             _chat({"text": text, "via": "voice"})
-        except Exception:
+        except Exception as e:
             log.exception("speech: chat dispatch failed")
+            speech.report_dispatch_failure(e.__class__.__name__)  # shown on the screen, not lost (#353)
     threading.Thread(target=run, name="speech-chat", daemon=True).start()
 
 
@@ -1101,6 +1113,7 @@ def main():
     threading.Thread(target=_recurring_loop, name="recurring", daemon=True).start()
     threading.Thread(target=_pomo_loop, name="pomodoro", daemon=True).start()
     threading.Thread(target=_reminder_loop, name="reminders", daemon=True).start()
+    threading.Thread(target=_day_prompt_loop, name="day-prompt", daemon=True).start()
     threading.Thread(target=_pending_loop, name="pending", daemon=True).start()
     speech.start(CFG, on_transcript=_speech_transcript, on_event=_speech_event)
     import input_tracker

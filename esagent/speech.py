@@ -398,6 +398,15 @@ def default_mic_name():
     return name
 
 
+_MM_ERRORS = {2: "マイクが見つかりません", 4: "マイクを別のアプリが使っています", 5: "マイクの接続が切れました",
+              6: "マイクのドライバーが応答しません（抜かれた・無効にされた可能性）", 7: "メモリが足りません"}
+
+
+def mic_error_text(code):
+    """A short Japanese reason for a winmm error code, for the screen (#353)."""
+    return f"{_MM_ERRORS.get(code, 'マイクからの録音が止まりました')}（winmm error {code}）"
+
+
 class WinMMCapture:
     """16 kHz / 16-bit mono microphone stream using winmm.dll waveIn* API."""
 
@@ -418,10 +427,12 @@ class WinMMCapture:
         self._next_idx = 0
         self._closed = False
         self._capture_rate = SAMPLE_RATE
+        self.failed = None  # why the stream stopped (a buffer could not be handed back), or None (#353)
 
     def open(self):
         self._next_idx = 0
         self._closed = False
+        self.failed = None
         self._k32.CreateEventW.restype = ctypes.c_void_p
         self._event = self._k32.CreateEventW(None, False, False, None)
         if not self._event:
@@ -502,7 +513,12 @@ class WinMMCapture:
             if not self._closed:
                 res = self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
                 if res != 0:
-                    log.warning("speech: waveInAddBuffer failed (err=%s, idx=%s)", res, idx)
+                    # The device is gone or the handle broke (err=6: no driver, e.g. the mic was unplugged).
+                    # Every later buffer fails the same way, so say it once and let the loop reopen (#353).
+                    self._next_idx = (idx + 1) % n
+                    self.failed = mic_error_text(res)
+                    log.warning("speech: waveInAddBuffer failed (err=%s, idx=%s); mic stream stopped", res, idx)
+                    return out
             self._next_idx = (idx + 1) % n
         return out
 
@@ -1203,6 +1219,51 @@ def play_sleep_cue(cfg=None):
     return _play_wav_async(path)
 
 
+MIC_RETRY_MAX_S = 30.0
+
+
+def _open_capture(dev_id):
+    cap = _capture_factory(device_id=dev_id) if _capture_factory is WinMMCapture else _capture_factory()
+    cap.open()
+    return cap
+
+
+def _idle_line():
+    return "聞いています…" if settings()["mode"] == "active" else "「Es」待機中…"
+
+
+def _recover_mic(cap, dev_id, reason):
+    """The stream stopped (device lost, buffers refused): show it and reopen with a growing wait.
+    Returns the new capture, or None when listening was stopped meanwhile (#353)."""
+    try:
+        cap.close()
+    except Exception:
+        pass
+    _state["error"] = reason
+    _state["last_event"] = "mic_lost"
+    _set_line(f"{reason}。つなぎ直しています…")
+    wait, tries = 1.0, 0
+    while not _stop_evt.is_set():
+        tries += 1
+        try:
+            new = _open_capture(dev_id)
+        except Exception as e:
+            if tries == 1:
+                log.warning("speech: mic reopen failed: %s; retrying up to every %.0fs", e, MIC_RETRY_MAX_S)
+            _state["error"] = str(e)
+            _set_line(f"マイクにつなげません（{e}）。マイクを確かめてね。{int(wait)} 秒後にもう一度試します")
+            if _stop_evt.wait(wait):
+                break
+            wait = min(MIC_RETRY_MAX_S, wait * 2)
+            continue
+        _state["error"] = ""
+        _state["last_event"] = "mic_reopened"
+        _set_line(_idle_line())
+        log.info("speech: mic reopened after %d attempt(s)", tries)
+        return new
+    return None
+
+
 def _loop(cfg):
     global _active_since
     vad = EnergyVad(
@@ -1221,9 +1282,8 @@ def _loop(cfg):
     return_to_wake = settings()["mode"] == "wake"
 
     dev_id, dev_name = resolve_mic(settings().get("mic_name", ""))
-    cap = _capture_factory(device_id=dev_id) if _capture_factory is WinMMCapture else _capture_factory()
     try:
-        cap.open()
+        cap = _open_capture(dev_id)
     except Exception as e:
         _state["error"] = str(e)
         _state["listening"] = False
@@ -1278,6 +1338,13 @@ def _loop(cfg):
                 stop_engine()
 
             frames = cap.read_frames(timeout_ms=150)
+            failed = getattr(cap, "failed", None)
+            if failed and not frames:
+                vad.reset()
+                cap = _recover_mic(cap, dev_id, failed)
+                if cap is None:
+                    break
+                continue
             for frame in frames:
                 if _stop_evt.is_set():
                     break
@@ -1294,12 +1361,12 @@ def _loop(cfg):
                         log.warning("speech: 3s continuous silence (<= %.1f dBFS); reopening mic", SILENCE_DB_THRESHOLD)
                         try:
                             cap.close()
-                            cap = _capture_factory(device_id=dev_id) if _capture_factory is WinMMCapture else _capture_factory()
-                            cap.open()
+                            cap = _open_capture(dev_id)
                             vad.reset()
                         except Exception as e:
-                            _state["error"] = str(e)
-                            log.warning("speech: mic reopen failed: %s", e)
+                            cap = _recover_mic(cap, dev_id, str(e))
+                            if cap is None:
+                                return
                         break
                 else:
                     silent_frames = 0
@@ -1327,7 +1394,8 @@ def _loop(cfg):
                     _active_since = time.time()
                     _enqueue_utterance(pcm, cfg, wake_delay_s)
     finally:
-        cap.close()
+        if cap is not None:
+            cap.close()
         _state["listening"] = False
         _state["vad_active"] = False
         _state["pending_wake"] = False
@@ -1345,8 +1413,18 @@ def _dispatch_active_text(text, cfg):
             cb(fixed)
         except Exception:
             log.exception("speech: on_transcript failed")
+            report_dispatch_failure()
+            return
     if settings()["mode"] == "active":
         _set_line("聞いています…")
+
+
+def report_dispatch_failure(reason=""):
+    """What was heard could not reach the chat: say so instead of failing silently (#353).
+    The heard text is not repeated here or in the log."""
+    _state["error"] = "聞き取った言葉をチャットに送れませんでした" + (f"（{reason}）" if reason else "")
+    _state["last_event"] = "dispatch_failed"
+    _set_line("聞き取った言葉を送れなかったよ。もう一度話しかけるか、チャットに入力してね")
 
 
 def _handle_utterance(pcm, cfg, wake_delay_s, schedule_wake):
