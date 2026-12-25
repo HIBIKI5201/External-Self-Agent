@@ -88,6 +88,14 @@ def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
                 sb.chat(Q)
                 threads[-1].join(5)
                 assert len(db.recent_messages(50)) == before + 2
+            # Not stored (e.g. the deadline passed while waiting for the database): not spoken either.
+            notes = iter(["メモの3冊を先に読もう。"])
+            said = []
+            with patch.object(db, "add_message_after", return_value=None), \
+                    patch("voice.say", lambda *a, **k: said.append(a)):
+                sb.chat(Q)
+                threads[-1].join(5)
+            assert said == []
             # The conditional write itself: refused after a newer user message or a clear.
             last = db.add_message("user", "x")
             import time
