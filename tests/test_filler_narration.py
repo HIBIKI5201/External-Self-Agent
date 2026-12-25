@@ -10,7 +10,6 @@ import conversation_state
 import db
 import events
 import filler
-import pet
 from support import Sandbox
 
 
@@ -82,24 +81,7 @@ def test_first_partial_chunk_cancels_pending_filler():
         conversation_state.stage(None)
 
 
-def test_pet_reacts_to_thinking_narration_ephemerally():
-    p = pet.Pet.__new__(pet.Pet)
-    p.asking = False
-    calls = []
-    p.say = lambda text, **kw: calls.append((text, kw))
-    p._on_event({"kind": "thinking_narration", "text": "うーん、ちょっと考えてるね…", "stage": "判断中"})
-    assert len(calls) == 1
-    assert calls[0][0] == "うーん、ちょっと考えてるね…"
-    assert calls[0][1].get("record") is False and calls[0][1].get("voice") is False
-
-    # Must not cover an active button question
-    p.asking = True
-    p._on_event({"kind": "thinking_narration", "text": "上書きしない", "stage": "判断中"})
-    assert len(calls) == 1
-
-
 if __name__ == "__main__":
     test_filler_fires_after_delay_and_does_not_pollute_messages()
     test_first_partial_chunk_cancels_pending_filler()
-    test_pet_reacts_to_thinking_narration_ephemerally()
     print("test_filler_narration ok")

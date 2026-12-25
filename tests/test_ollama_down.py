@@ -40,7 +40,7 @@ def test_small_talk_when_offline_says_cannot_connect_and_logs_warning():
         assert "接続できません" in note and "自動で返事する" in note, note
         assert "履歴とタスクを確認" not in note, note
         assert [m["content"] for m in db.pending_messages()] == ["ありがとう"]
-        assert warning.called and "gemini-cli" in warning.call_args_list[0].args[0]
+        assert warning.called and "gemini" in warning.call_args_list[0].args[1]  # provider name (SPD-1)
         assert db.list_tasks(include_done=True) == tasks
 
 

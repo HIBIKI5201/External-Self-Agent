@@ -3,6 +3,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "esagent"))
+import support  # noqa: E402
+
+support.require_windows()  # pet.py needs tkinter and ctypes.windll
 import pet
 
 
