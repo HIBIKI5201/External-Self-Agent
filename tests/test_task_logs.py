@@ -1,5 +1,7 @@
 """The dated progress log of a task, apart from its memo."""
 import ai_hub
+import datetime as dt
+
 import brain
 import conversation_jobs
 import db
@@ -17,7 +19,7 @@ def test_progress_goes_to_the_log_and_leaves_the_memo_alone():
         after = db.update_task(t["id"], notes_append="構成は3章に決めた")
         assert after["notes"] == t["notes"]  # the details stay as they were
         assert after["rev"] == t["rev"]  # nothing new for Google ToDo
-        assert after["updated_at"] > t["updated_at"]
+        assert after["updated_at"] == t["updated_at"]  # Google sync compares it: a log must not win a conflict
         assert after["last_log"] == "構成は3章に決めた" and after["last_log_at"]
         logs = db.list_task_logs(t["id"])
         assert [l["body"] for l in logs] == ["2章まで書いた", "構成は3章に決めた"]
@@ -84,6 +86,7 @@ def test_a_deleted_entry_id_is_not_reused_and_the_router_sees_the_latest():
         second = db.add_task_log(t["id"], "清書")
         assert second["id"] != first["id"] and second["body"] == "清書"
         assert "清書" in brain._task_line(db.get_task(t["id"]))  # the router's list (notes=False) too
+        assert "清書" in brain._router_prompt(dt.date(2026, 12, 25))
 
 
 def test_progress_that_matches_the_end_of_the_memo_is_still_logged():

@@ -460,7 +460,9 @@ def _v11_task_logs(con):
     con.execute(
         "CREATE TABLE IF NOT EXISTS task_logs("
         "id INTEGER PRIMARY KEY AUTOINCREMENT, "  # a deleted entry's id never names a new one
-        "task_id INTEGER NOT NULL REFERENCES tasks(id), "
+        # No REFERENCES: an older version that deletes a task (gsync) without knowing this table
+        # must not fail on a foreign key; deleting a task deletes its log here (gsync._delete_local).
+        "task_id INTEGER NOT NULL, "
         "body TEXT NOT NULL, "
         "created_at TEXT NOT NULL)"
     )
@@ -852,10 +854,12 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
             sets.append("project_id = ?"); args.append(p["id"])
     if notes is not None and notes.strip() != (task["notes"] or ""):
         sets.append("notes = ?"); args.append(notes.strip())
-    logged = bool(notes_append and notes_append.strip()) and _add_task_log(con, task_id, notes_append)
+    if notes_append and notes_append.strip():
+        _add_task_log(con, task_id, notes_append)
+    # The log alone moves neither rev nor updated_at: both are what Google ToDo sync compares,
+    # and a log entry must not make a stale local edit win over a newer one on Google.
     if sets:
-        sets.append("rev = rev + 1")  # rev is what Google ToDo has seen; the log is not sent there
-    if sets or logged:
+        sets.append("rev = rev + 1")
         sets.append("updated_at = ?"); args.append(dt.datetime.now().isoformat(timespec="microseconds"))
         con.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*args, task_id))
     return _task(con, task_id)
@@ -872,7 +876,7 @@ def _add_task_log(con, task_id, body):
 
 
 def add_task_log(task_id, body):
-    """A dated entry (progress, a decision) on the task; touches updated_at but not the memo or rev.
+    """A dated entry (progress, a decision) on the task; touches neither the memo nor rev / updated_at.
     Returns the entry this call added (read in the same transaction), or None if there is no such task."""
     if not (body or "").strip():
         raise ValueError("経過メモが空です。")
@@ -880,8 +884,6 @@ def add_task_log(task_id, body):
         if not _task(con, task_id):
             return None
         log_id = _add_task_log(con, task_id, body)
-        con.execute("UPDATE tasks SET updated_at = ? WHERE id = ?",
-                    (dt.datetime.now().isoformat(timespec="microseconds"), task_id))
         return dict(con.execute(LOG_SELECT + " WHERE id = ?", (log_id,)).fetchone())
 
 

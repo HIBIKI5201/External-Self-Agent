@@ -33,7 +33,7 @@ def test_a_memo_edit_does_not_make_an_old_completion_today():
         old = db.add_task("先週の課題")
         db.update_task(old["id"], status="done")
         _done_days_ago(old["id"], 3)
-        db.update_task(old["id"], notes_append="あとで見直す")  # updated_at is today again
+        db.update_task(old["id"], notes="あとで見直す")  # updated_at is today again
         new = db.add_task("今日の課題")
         db.update_task(new["id"], status="done")
         out = skills._Run(sb.cfg).t_recently_done()

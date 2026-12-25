@@ -1119,6 +1119,8 @@ def _action_reply(cfg, text, history, intent, events, touched):
 
 def _first_step(cfg, text, task, forbidden=()):
     memo = task["notes"].strip()[-200:]
+    if (task.get("last_log") or "").strip():  # where it stands now (#388): the memo no longer has it
+        memo = (memo + "\n" if memo else "") + f"Latest progress: {task['last_log'].strip()[-160:]}"
     about = projects.context_lines([task["project"]])
     project_note = f"\nProject note (what this project is about): {about[2:]}" if about else ""
     note_hint = ("This is an essay/note topic: suggest writing three bullet points based on the memo."
