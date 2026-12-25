@@ -863,6 +863,19 @@ def add_message(role, content, status=None):
         return cur.lastrowid
 
 
+def add_message_after(last_user_id, role, content):
+    """Store only while `last_user_id` is still the newest user message (None if a message came or the chat
+    was cleared): one statement, so nothing can be saved between the check and the write."""
+    with connect() as con:
+        import conversation_jobs as jobs
+        request_id, revision = jobs.message_metadata()
+        cur = con.execute(f"INSERT INTO messages(id, role, content, created_at, status, request_id, request_revision) "
+                          f"SELECT {NEW_MESSAGE_ID}, ?, ?, ?, NULL, ?, ? "
+                          "WHERE (SELECT MAX(id) FROM messages WHERE role = 'user') IS ?",
+                          (role, content, now(), request_id, revision, last_user_id))
+        return cur.lastrowid if cur.rowcount else None
+
+
 def set_message_status(message_id, status):
     with connect() as con:
         con.execute("UPDATE messages SET status = ? WHERE id = ?", (status, message_id))

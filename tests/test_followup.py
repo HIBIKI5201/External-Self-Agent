@@ -68,9 +68,30 @@ def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
                 sb.chat(Q)
                 threads[-1].join(5)
                 assert len(db.recent_messages(50)) == before + 2  # only the question and the first answer
-            # A new message came while the note was being written: dropped.
-            with patch.object(followup, "_last_user_id", lambda: -1):
+            # A new message came while the note was being written (stored by any path, no lock): dropped.
+            notes = iter(["メモの3冊を先に読もう。"] * 3)
+            real_chat = fake_chat
+
+            def chat_then_new_message(cfg, messages, **kw):
+                out = real_chat(cfg, messages, **kw)
+                if "follow-up" in messages[0]["content"]:
+                    db.add_message("user", "待って、別の話")
+                return out
+            with patch.object(llm, "chat", chat_then_new_message):
+                before = len(db.recent_messages(50))
+                sb.chat(Q)
+                threads[-1].join(5)
+                assert len(db.recent_messages(50)) == before + 3  # question, first answer, the new message
+            # The note took longer than the whole limit: dropped.
+            with patch.object(followup, "TIMEOUT", -1):
                 before = len(db.recent_messages(50))
                 sb.chat(Q)
                 threads[-1].join(5)
                 assert len(db.recent_messages(50)) == before + 2
+            # The conditional write itself: refused after a newer user message or a clear.
+            last = db.add_message("user", "x")
+            assert db.add_message_after(last, "assistant", "ok")
+            db.add_message("user", "y")
+            assert db.add_message_after(last, "assistant", "late") is None
+            db.clear_messages()
+            assert db.add_message_after(last, "assistant", "cleared") is None

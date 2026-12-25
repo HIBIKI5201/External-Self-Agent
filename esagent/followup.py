@@ -20,7 +20,6 @@ import threading
 import time
 
 import conversation_jobs as jobs
-import conversation_state
 import db
 import llm
 import projects
@@ -35,12 +34,6 @@ _SENTENCE_RE = re.compile(r"^.*?[。！!？?](?=\s|$|[^」』）)])", re.S)
 
 def wanted(text, intent):
     return intent == "advise" and bool(DEPTH_RE.search(text or "") or len((text or "").strip()) >= LONG_CHARS)
-
-
-def _last_user_id():
-    with db.connect() as con:
-        row = con.execute("SELECT MAX(id) FROM messages WHERE role = 'user'").fetchone()
-    return row[0] if row else None
 
 
 def material(task):
@@ -97,16 +90,10 @@ def start(cfg, text, first, task_id, after_id):
             note = compose(cfg, text, first, task)
             if note is None or time.monotonic() > deadline:
                 return
-            # The conversation lock is held while a message is taken in or answered, so the check and the
-            # write cannot be split by a new message.
-            if not conversation_state.lock.acquire(timeout=max(0.1, deadline - time.monotonic())):
+            # Saved only if no user message came (and the chat was not cleared) since the question: the check
+            # and the write are one statement, whoever stores messages and whatever lock they hold.
+            if db.add_message_after(after_id, "assistant", f"（さっきの「{text[:24]}」への補足）\n{note}") is None:
                 return
-            try:
-                if _last_user_id() != after_id:
-                    return  # a new message, or the chat was cleared: the note is no longer wanted
-                db.add_message("assistant", f"（さっきの「{text[:24]}」への補足）\n{note}")
-            finally:
-                conversation_state.lock.release()
             m = _SENTENCE_RE.match(note)
             import voice
             voice.say(cfg, (m.group(0) if m else note)[:120], key=f"followup:{after_id}")
