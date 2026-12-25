@@ -137,8 +137,8 @@ def _task_line(t, notes=False):
         line += f" ({', '.join(extra)})"
     if notes and t["notes"].strip():
         line += f"\n    メモ: {t['notes'].strip()[-200:]}"
-    if notes and (t.get("last_log") or "").strip():
-        line += f"\n    最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()[-120:]}"
+    if (t.get("last_log") or "").strip():  # where the task stands, also in the router's short list
+        line += f"\n    最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()[-(120 if notes else 60):]}"
     return line
 
 

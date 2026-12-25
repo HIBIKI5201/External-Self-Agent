@@ -394,7 +394,7 @@ def _intended_update(task, title, due, project, notes, said, own=None):
     # 「週課交換」 instead of a rename (#88).
     echo = echo or re.sub(r"\s+", "", notes) == re.sub(r"\s+", "", task["title"] or "")
     if notes and not echo and (_NOTE_HINT_RE.search(said) or (named and _similarity(said, notes) >= 0.5)) \
-            and (task.get("last_log") or "").strip() != notes and not (task["notes"] or "").rstrip().endswith(notes):
+            and (task.get("last_log") or "").strip() != notes:
         change["notes_append"] = notes
     return change
 

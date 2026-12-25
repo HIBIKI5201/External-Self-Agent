@@ -444,8 +444,22 @@ let S = { tasks: [], done: [], projects: [], handoffs: [], messages: [], llm: {}
 let busy = false;
 const openTasks = new Set();
 const taskLogs = new Map();  // task id → its dated progress log, fetched when the task is opened
+const logsFailed = new Set();  // a failed fetch keeps what was shown and says so
+const logSending = new Set();  // one add at a time per task (a double Enter must not save twice)
 async function loadLogs(id) {
-  try { taskLogs.set(id, (await api(`/api/tasks/${id}/logs`)).logs); } catch { taskLogs.set(id, []); }
+  try { taskLogs.set(id, (await api(`/api/tasks/${id}/logs`)).logs); logsFailed.delete(id); }
+  catch { logsFailed.add(id); }
+}
+// Re-render without losing what is being typed in a task's memo or log box.
+function renderKeep() {
+  const typed = [...document.querySelectorAll("[data-notes], [data-newlog]")]
+    .map((el) => [el.dataset.notes ? `[data-notes="${el.dataset.notes}"]` : `[data-newlog="${el.dataset.newlog}"]`, el.value,
+                  el === document.activeElement]);
+  render();
+  for (const [sel, value, focused] of typed) {
+    const el = document.querySelector(sel);
+    if (el) { el.value = value; if (focused) el.focus(); }
+  }
 }
 const logStamp = (at) => at ? `${+at.slice(5, 7)}/${+at.slice(8, 10)} ${at.slice(11, 16)}` : "";
 const repText = (r) => { const p = r.split(" "); return p[0] === "daily" ? `毎日 ${p[1]}` : `毎週${"月火水木金土日"[+p[1]]} ${p[2]}`; };
@@ -467,11 +481,10 @@ async function api(path, body) {
 }
 
 async function refresh() {
-  try { S = await api("/api/state"); render(); } catch (e) { setStatus(false, "サーバーに接続できません"); return; }
-  // An open task whose newest log entry changed elsewhere (chat, /note, a coding agent) reloads its log.
-  const stale = [...S.tasks, ...S.done].filter((t) => openTasks.has(t.id) && taskLogs.has(t.id)
-    && (taskLogs.get(t.id).at(-1)?.created_at || null) !== (t.last_log_at || null));
-  if (stale.length) { await Promise.all(stale.map((t) => loadLogs(t.id))); render(); }
+  try { S = await api("/api/state"); renderKeep(); } catch (e) { setStatus(false, "サーバーに接続できません"); return; }
+  // Open tasks reload their log: it may have changed elsewhere (chat, /note, a coding agent, another tab).
+  const open = [...openTasks].filter((id) => taskLogs.has(id) || logsFailed.has(id));
+  if (open.length) { await Promise.all(open.map(loadLogs)); renderKeep(); }
 }
 
 function setStatus(ok, text) {
@@ -555,7 +568,8 @@ function render() {
         <div class="logs"><div class="logs-head">経過メモ <span class="meta">どこまで進んだか・決めたこと（日付付き）</span></div>
           ${(taskLogs.get(t.id) || []).slice().reverse().map((l) => `<div class="log"><span class="when">${esc(logStamp(l.created_at))}</span>
             <span class="body">${esc(l.body)}</span><button class="ghost x" data-dellog="${l.id}" data-logtask="${t.id}" title="この経過メモを消す">×</button></div>`).join("")
-            || (taskLogs.has(t.id) ? `<div class="meta">まだありません</div>` : `<div class="meta">読み込み中…</div>`)}
+            || (taskLogs.has(t.id) ? `<div class="meta">まだありません</div>` : logsFailed.has(t.id) ? "" : `<div class="meta">読み込み中…</div>`)}
+          ${logsFailed.has(t.id) ? `<div class="meta"><span class="over">経過メモを読み込めませんでした（次の更新でもう一度読みます）</span></div>` : ""}
           <div class="row"><input data-newlog="${t.id}" placeholder="例: 2章まで書いた／構成は3章に決めた" maxlength="1000">
             <button data-addlog="${t.id}">記録</button></div></div>
       </div>` : ""}
@@ -964,12 +978,15 @@ document.addEventListener("click", async (e) => {
     if (d.expand) {
       const id = +d.expand;
       if (openTasks.has(id)) { openTasks.delete(id); return render(); }
-      openTasks.add(id); render(); await loadLogs(id); return render();
+      openTasks.add(id); render(); await loadLogs(id); return renderKeep();
     }
     if (d.addlog) {
       const input = document.querySelector(`[data-newlog="${d.addlog}"]`);
       if (!input.value.trim()) return input.focus();
-      await api(`/api/tasks/${d.addlog}/logs`, { body: input.value });
+      if (logSending.has(d.addlog)) return;
+      logSending.add(d.addlog);
+      try { await api(`/api/tasks/${d.addlog}/logs`, { body: input.value }); }
+      finally { logSending.delete(d.addlog); }
       input.value = "";
       await loadLogs(+d.addlog);
       window.Es?.say("経過、書いておいたよ。", { ms: 2500 });

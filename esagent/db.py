@@ -459,7 +459,7 @@ def _v11_task_logs(con):
     # the log what was done or decided and when. Local only: Google ToDo has no place for it.
     con.execute(
         "CREATE TABLE IF NOT EXISTS task_logs("
-        "id INTEGER PRIMARY KEY, "
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "  # a deleted entry's id never names a new one
         "task_id INTEGER NOT NULL REFERENCES tasks(id), "
         "body TEXT NOT NULL, "
         "created_at TEXT NOT NULL)"
@@ -863,25 +863,32 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
 
 # ---- task progress log ------------------------------------------------------
 
+LOG_SELECT = "SELECT id, task_id, body, created_at FROM task_logs"
+
+
 def _add_task_log(con, task_id, body):
-    con.execute("INSERT INTO task_logs(task_id, body, created_at) VALUES(?, ?, ?)",
-                (task_id, body.strip(), now()))
-    return True
+    return con.execute("INSERT INTO task_logs(task_id, body, created_at) VALUES(?, ?, ?)",
+                       (task_id, body.strip(), now())).lastrowid
 
 
 def add_task_log(task_id, body):
-    """A dated entry (progress, a decision) on the task; touches updated_at but not the memo or rev."""
+    """A dated entry (progress, a decision) on the task; touches updated_at but not the memo or rev.
+    Returns the entry this call added (read in the same transaction), or None if there is no such task."""
     if not (body or "").strip():
         raise ValueError("経過メモが空です。")
-    if not update_task(task_id, notes_append=body):
-        return None
-    return list_task_logs(task_id)[-1]
+    with connect() as con:
+        if not _task(con, task_id):
+            return None
+        log_id = _add_task_log(con, task_id, body)
+        con.execute("UPDATE tasks SET updated_at = ? WHERE id = ?",
+                    (dt.datetime.now().isoformat(timespec="microseconds"), task_id))
+        return dict(con.execute(LOG_SELECT + " WHERE id = ?", (log_id,)).fetchone())
 
 
 def list_task_logs(task_id, limit=None):
     """The task's log, oldest first (limit: only the newest that many)."""
     with connect() as con:
-        sql = "SELECT id, task_id, body, created_at FROM task_logs WHERE task_id = ? ORDER BY id DESC"
+        sql = LOG_SELECT + " WHERE task_id = ? ORDER BY id DESC"
         rows = [dict(r) for r in con.execute(sql + (" LIMIT ?" if limit else ""), (task_id, limit) if limit else (task_id,))]
     return rows[::-1]
 
@@ -892,7 +899,7 @@ def update_task_log(log_id, body):
     with connect() as con:
         if not con.execute("UPDATE task_logs SET body = ? WHERE id = ?", (body.strip(), log_id)).rowcount:
             return None
-        return dict(con.execute("SELECT id, task_id, body, created_at FROM task_logs WHERE id = ?", (log_id,)).fetchone())
+        return dict(con.execute(LOG_SELECT + " WHERE id = ?", (log_id,)).fetchone())
 
 
 def delete_task_log(log_id):

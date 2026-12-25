@@ -74,3 +74,22 @@ def test_the_same_progress_is_not_logged_twice_from_chat():
         assert "notes_append" not in task_apply._intended_update(task, None, None, None, "構成は3章", said)
         assert task_apply._intended_update(task, None, None, None, "4章も足す", "卒論のメモに4章も足すと書いて") \
             == {"notes_append": "4章も足す"}
+
+
+def test_a_deleted_entry_id_is_not_reused_and_the_router_sees_the_latest():
+    with Sandbox(copy_real=False):
+        t = db.add_task("卒論")
+        first = db.add_task_log(t["id"], "下書き")
+        db.delete_task_log(first["id"])
+        second = db.add_task_log(t["id"], "清書")
+        assert second["id"] != first["id"] and second["body"] == "清書"
+        assert "清書" in brain._task_line(db.get_task(t["id"]))  # the router's list (notes=False) too
+
+
+def test_progress_that_matches_the_end_of_the_memo_is_still_logged():
+    with Sandbox(copy_real=False):
+        t = db.add_task("卒論", notes="構成は3章")
+        db.add_task_log(t["id"], "構成は4章に変更")
+        said = "卒論の経過に構成は3章と書いて"
+        assert task_apply._intended_update(db.get_task(t["id"]), None, None, None, "構成は3章", said) \
+            == {"notes_append": "構成は3章"}
