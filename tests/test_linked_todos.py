@@ -39,7 +39,7 @@ def _source(sb, **values):
 
 
 def _write(path, bp="false", afentis="false", text=None):
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:  # CRLF test data stays CRLF on Windows
         f.write(text if text is not None else TOML.format(bp=bp, afentis=afentis))
     st = os.stat(path)  # a new mtime even within the same tick, so the change is noticed
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
@@ -260,3 +260,23 @@ def test_crlf_files_read_and_bare_cr_is_named():
         _write(path, text='[[items]]\rname = "Narin"\rdone = false\r')
         r = linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]
         assert r["state"] == "broken" and "CR だけ" in r["error"], r
+
+
+def test_an_unreadable_file_is_tried_again_without_a_change():
+    """Review of #354: permissions can come back with the same mtime and size."""
+    from unittest.mock import patch
+    with Sandbox(copy_real=False) as sb:
+        path = _source(sb)
+        real = linked_todos.read_items
+        calls = []
+
+        def locked(p):
+            calls.append(p)
+            if len(calls) < 3:
+                raise linked_todos.SourceError("unreadable", "読み取れません（PermissionError）")
+            return real(p)
+        with patch.object(linked_todos, "read_items", locked):
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "unreadable"
+            assert linked_todos.run_once(sb.cfg) == {}  # tried again, said once
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "ok"
+        assert len(calls) == 3
