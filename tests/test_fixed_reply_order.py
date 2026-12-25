@@ -36,6 +36,10 @@ TABLE = (
     ("資料の修正、今日はやる気でないから明日にする", "model"),
     # #193: asking for the schedule.
     ("明日の予定は？", "schedule"),
+    # #157: the long-term plans kept from conversation, before the calendar's own events.
+    ("長期の予定は？", "long_plans"),
+    ("目標の2番を消して", "long_plans"),
+    ("年内に痩せるのが目標", "model"),
     # #287: putting something on the calendar is not a task.
     ("11/22の予定に町内会の集まりを追加して", "calendar_add"),
     # #4: the Claude plan's usage, not a task.

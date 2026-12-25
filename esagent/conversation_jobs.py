@@ -35,11 +35,12 @@ SCRATCH_TABLES = {
 }
 DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
-                    "companion_day", "companion_today", "memory_declined", "profile_hidden", "profile_fixed"}
+                    "companion_day", "companion_today", "memory_declined", "profile_hidden", "profile_fixed",
+                    "long_plans", "long_plans_declined"}
 DURABLE_SETTING_PREFIXES = ("snooze:", "task_context_corrections:", "day_prompt:")
 SCRATCH_SETTINGS = {"pending_focus", "pending_feature", "active_offer", "last_advice", "task_context_draft",
                     "messages_last_id", "bgm_sync", "calendar_list", "calendar_sync", "calendar_changes", "calendar_changes_day", "google_state", "google_last_sync",
-                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at",
+                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at", "long_plan_offer_at",
                     "gmail_last_sync", "gmail_last_error", "contacts_last_sync"}
 SCRATCH_SETTING_PREFIXES = ("linked:", "google_", "handoff_provider:")
 _WRITE = re.compile(r"^(INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+[\"`\[]?(\w+)", re.I)
