@@ -305,13 +305,20 @@ def state():
             "sync": _json_setting("calendar_sync", {})}
 
 
+def _record_error(e):
+    """Keep the last good sync's count: it tells the next sync that this is not the first one (#157)."""
+    last = _json_setting("calendar_sync", {})
+    kept = {"count": last["count"]} if "count" in last else {}
+    db.set_setting("calendar_sync", json.dumps({**kept, "at": db.now(), "error": str(e)[:200]}, ensure_ascii=False))
+
+
 def _loop():
     while True:
         try:
             if ready():
                 sync()
         except (gauth.AuthError, gauth.OfflineError, gapi.SyncError, CalendarError) as e:
-            db.set_setting("calendar_sync", json.dumps({"at": db.now(), "error": str(e)[:200]}, ensure_ascii=False))
+            _record_error(e)
         except Exception:
             pass
         time.sleep(SYNC_MINUTES * 60)

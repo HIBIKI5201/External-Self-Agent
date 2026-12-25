@@ -232,3 +232,41 @@ def test_changes_are_kept_when_the_reply_is_not_stored():
         calendar_view.told_changes(found)
         assert calendar_view.pending_changes() == []  # told today
         assert json.loads(db.get_setting("calendar_changes")) == [b]  # kept for the next day
+
+
+def test_an_error_after_a_good_sync_keeps_changes_coming():
+    """Review of #157: success, then an error, then recovery still compares with the kept events."""
+    google = FakeGoogle()
+    with Sandbox(copy_real=False), connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        calendar_view.sync()
+        calendar_view._record_error(calendar_view.CalendarError("offline"))
+        assert json.loads(db.get_setting("calendar_sync"))["error"] == "offline"
+        google.events["me@example.com"].append({"id": "n1", "summary": "合宿", "start": day(10), "end": day(12)})
+        calendar_view.sync()
+        assert [c["title"] for c in calendar_view.pending_changes()] == ["合宿"]
+
+
+def test_changes_stay_when_the_reply_is_cancelled():
+    """Review of #157: a request stopped while its reply is stored leaves the changes for the next talk."""
+    import conversation_jobs
+    a = {"kind": "added", "title": "合宿", "line": "・1/10（土） 〜1/12 合宿"}
+    with Sandbox(copy_real=False) as sb:
+        calendar_view._remember_changes([a])
+        real = db.add_message
+
+        def stop_on_reply(role, *args, **kwargs):
+            if role == "assistant":
+                raise conversation_jobs.Stopped()
+            return real(role, *args, **kwargs)
+        with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
+                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
+                patch.object(brain_mod(), "_respond", return_value="おはよう。"):
+            with patch.object(db, "add_message", side_effect=stop_on_reply):
+                try:
+                    sb.chat("おはよう")
+                except conversation_jobs.Stopped:
+                    pass
+            assert calendar_view.pending_changes() == [a]
+            assert "合宿が入った" in sb.chat("ねえ")["reply"]
+        assert calendar_view.pending_changes() == []
