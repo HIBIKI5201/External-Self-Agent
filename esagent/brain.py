@@ -2598,6 +2598,10 @@ def _chat(text, cfg, message_id=None, via=None):
                 or db.get_setting('pending_feature') else memory_offer.candidate(text))
     if remember:
         reply = (reply or "").rstrip() + "\n" + memory_offer.line(remember)
+    if not late and intent in ("chat", "advise") and reply:
+        news = calendar_view.changes_line()  # big calendar changes, once in the day's first talk (#157)
+        if news:
+            reply = reply.rstrip() + "\n" + news
     db.add_message("assistant", reply or "（返答なし）")
     if events:
         db.add_message("notice", "\n".join(events))

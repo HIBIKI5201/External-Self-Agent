@@ -116,6 +116,73 @@ def _row(cal, ev, today):
             (ev.get("location") or "")[:200])
 
 
+# ---- changes worth mentioning (#157, decision 5) ------------------------------
+# Only big events: all-day, several days, or at least BIG_HOURS long. Found by comparing what a sync
+# brings with what the last one kept; said once, in the day's first conversation (05:00 boundary).
+
+BIG_HOURS = 2
+CHANGES_MAX = 5
+COLUMNS = ("cal_id", "event_id", "cal_name", "title", "start", "end", "all_day", "location")
+
+
+def _big(e):
+    if e["all_day"] or e["start"][:10] != e["end"][:10]:
+        return True
+    try:
+        hours = (dt.datetime.fromisoformat(e["end"]) - dt.datetime.fromisoformat(e["start"])).total_seconds() / 3600
+    except ValueError:
+        return False
+    return hours >= BIG_HOURS
+
+
+def changes_between(old, new, today):
+    """[{kind: added|removed|moved, title, line}] for big events that start today or later."""
+    old = {(e["cal_id"], e["event_id"]): e for e in old}
+    new = {(e["cal_id"], e["event_id"]): e for e in new}
+    out = []
+    for key, e in new.items():
+        if e["start"][:10] < today.isoformat() or not _big(e):
+            continue
+        before = old.get(key)
+        if before is None:
+            # A short event can be new only because the window moved on by a day: not a change.
+            if e["all_day"] or e["start"][:10] != e["end"][:10] or \
+                    (dt.date.fromisoformat(e["start"][:10]) - today).days < DETAIL_DAYS - 1:
+                out.append({"kind": "added", "title": e["title"], "line": _line(e)})
+        elif (before["start"], before["end"]) != (e["start"], e["end"]):
+            out.append({"kind": "moved", "title": e["title"], "line": _line(e)})
+    for key, e in old.items():
+        if key not in new and e["start"][:10] >= today.isoformat() and _big(e):
+            out.append({"kind": "removed", "title": e["title"], "line": _line(e)})
+    return out
+
+
+def _remember_changes(found):
+    if not found:
+        return
+    kept = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
+    seen = {(c["kind"], c["line"]) for c in kept}
+    kept += [c for c in found if (c["kind"], c["line"]) not in seen]
+    db.set_setting("calendar_changes", json.dumps(kept[-CHANGES_MAX:], ensure_ascii=False))
+
+
+def changes_line(now=None):
+    """One line on the remembered changes for the day's first conversation, or "" (and forget them)."""
+    now = now or dt.datetime.now()
+    day = (now - dt.timedelta(hours=5)).date().isoformat()
+    if db.get_setting("calendar_changes_day") == day:
+        return ""
+    found = [c for c in _json_setting("calendar_changes", []) if isinstance(c, dict)]
+    db.set_setting("calendar_changes_day", day)
+    if not found:
+        return ""
+    db.set_setting("calendar_changes", "[]")
+    words = {"added": "が入った", "moved": "の日時が変わった", "removed": "がなくなった"}
+    parts = [f"{c['line'].lstrip('・')}{words.get(c['kind'], 'が変わった')}" for c in found[:3]]
+    more = f"（ほか {len(found) - 3} 件）" if len(found) > 3 else ""
+    return "そういえば、カレンダーで " + "、".join(parts) + more + "よ。"
+
+
 def sync():
     """Copy the chosen calendars' events into the DB. Returns the number of events kept."""
     if not ready():
@@ -135,9 +202,13 @@ def sync():
                 token = data.get("nextPageToken")
                 if not token:
                     break
+        first_sync = not db.get_setting("calendar_sync")  # everything is new then: nothing to mention
         with db.connect() as con:
+            old = [dict(r) for r in con.execute("SELECT * FROM calendar_events")]
             con.execute("DELETE FROM calendar_events")
             con.executemany("INSERT OR REPLACE INTO calendar_events VALUES(?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        if not first_sync:
+            _remember_changes(changes_between(old, [dict(zip(COLUMNS, r)) for r in rows], today))
         db.set_setting("calendar_sync", json.dumps({"at": db.now(), "error": "", "count": len(rows)}))
         return len(rows)
 

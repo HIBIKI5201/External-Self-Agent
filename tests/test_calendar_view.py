@@ -163,3 +163,38 @@ def test_requests_and_own_plans_are_not_schedule_questions():
                      "金曜の予定教えて", "明日出かける予定あったっけ？", "明日の予定ですが、何かありますか？",
                      "明日の予定なんですけど、何がある？", "明日の予定だけど、何かある？"):
             assert calendar_view.answer(text), text
+
+
+def test_big_changes_are_said_once_in_the_days_first_talk():
+    """#157 decision 5: new, moved and removed big events; nothing on the first sync or for short ones."""
+    google = FakeGoogle()
+    with Sandbox(copy_real=False) as sb, connected(), patch.object(calendar_view, "_req", google.req):
+        calendar_view.calendars(refresh=True)
+        calendar_view.sync()
+        assert calendar_view.changes_line() == ""  # the first sync is not news
+        db.set_setting("calendar_changes_day", "")
+        events = google.events["me@example.com"]
+        events.append({"id": "n1", "summary": "合宿", "start": day(10), "end": day(12)})
+        events.append({"id": "n2", "summary": "短い電話", "start": day(2, 9), "end": day(2, 10)})
+        events.append({"id": "n3", "summary": "発表会", "start": day(3, 13), "end": day(3, 17)})
+        next(e for e in events if e["id"] == "b")["start"] = day(6)  # 旅行 moved
+        events[:] = [e for e in events if e["id"] != "d"]  # 遠い連休 removed
+        calendar_view.sync()
+        with patch.object(brain_mod(), "_route", return_value=("chat", "", [])), \
+                patch.object(brain_mod(), "_respond_fast", return_value="おはよう。"), \
+                patch.object(brain_mod(), "_respond", return_value="おはよう。"):
+            first = sb.chat("おはよう")["reply"]
+            again = sb.chat("ねえ")["reply"]
+        assert "そういえば、カレンダーで" in first and "合宿が入った" in first, first
+        assert "旅行の日時が変わった" in first and "ほか 1 件" in first, first
+        assert "短い電話" not in first
+        assert "そういえば" not in again  # once a day
+        line = calendar_view.changes_between(
+            [], [{"cal_id": "c", "event_id": "e", "title": "x", "start": (TODAY - dt.timedelta(days=1)).isoformat(),
+                  "end": TODAY.isoformat(), "all_day": 1}], TODAY)
+        assert line == []  # past events are not news
+
+
+def brain_mod():
+    import brain
+    return brain
