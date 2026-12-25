@@ -1060,8 +1060,9 @@ def _speech_transcript(text):
     def run():
         try:
             _chat({"text": text, "via": "voice"})
-        except Exception:
+        except Exception as e:
             log.exception("speech: chat dispatch failed")
+            speech.report_dispatch_failure(e.__class__.__name__)  # shown on the screen, not lost (#353)
     threading.Thread(target=run, name="speech-chat", daemon=True).start()
 
 

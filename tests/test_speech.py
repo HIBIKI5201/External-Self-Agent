@@ -541,6 +541,86 @@ class SpeechTest(unittest.TestCase):
             finally:
                 speech.stop_worker()
 
+    def test_winmm_add_buffer_failure_stops_the_stream_once(self):
+        """#353: err=6 was logged for every buffer and the loop kept reading a dead stream."""
+        cap = speech.WinMMCapture.__new__(speech.WinMMCapture)
+        cap._closed = False
+        cap.failed = None
+        cap._hwi = ctypes.c_void_p(1)
+        cap._event = 2
+        cap._next_idx = 0
+        cap._k32 = types.SimpleNamespace(WaitForSingleObject=lambda ev, ms: 0)
+        cap._winmm = types.SimpleNamespace(waveInAddBuffer=lambda hwi, hdr_ref, sz: 6)
+        cap._buffers, cap._headers = [], []
+        for i in range(3):
+            buf = ctypes.create_string_buffer(b"ab", 2)
+            hdr = speech._WAVEHDR()
+            hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+            hdr.dwBufferLength = 2
+            hdr.dwBytesRecorded = 2
+            hdr.dwFlags = speech.WinMMCapture._WHDR_DONE
+            cap._buffers.append(buf)
+            cap._headers.append(hdr)
+        with self.assertLogs("esagent", level="WARNING") as logs:
+            self.assertEqual(cap.read_frames(timeout_ms=10), [b"ab"])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("winmm error 6", cap.failed)
+        self.assertIn("ドライバー", cap.failed)
+
+    def test_lost_mic_is_shown_and_reopened_with_backoff(self):
+        db.set_setting("speech", json.dumps({"backend": "local", "mode": "active", "use_gpu": False}))
+        opens = {"count": 0}
+        lines = []
+        back = threading.Event()
+
+        class _LostCap:
+            def __init__(self):
+                self.failed = None
+
+            def open(self):
+                opens["count"] += 1
+                if opens["count"] == 2:
+                    raise speech.SpeechError("マイクを開けません")
+                if opens["count"] >= 3:
+                    back.set()
+
+            def read_frames(self, timeout_ms=200):
+                time.sleep(0.01)
+                if opens["count"] == 1:
+                    self.failed = speech.mic_error_text(6)
+                    return []
+                return [_make_frame(3000)]
+
+            def close(self):
+                pass
+
+        real_set_line = speech._set_line
+        with unittest.mock.patch.object(speech, "_capture_factory", _LostCap), \
+                unittest.mock.patch.object(speech, "start_prewarm", lambda c=None: None), \
+                unittest.mock.patch.object(speech, "_set_line", lambda t: (lines.append(t), real_set_line(t))):
+            try:
+                speech.start_worker({})
+                self.assertTrue(back.wait(timeout=4.0), f"opens={opens['count']}")
+                time.sleep(0.05)
+                self.assertEqual(speech._state["error"], "")
+                self.assertTrue(speech._state["listening"])
+            finally:
+                speech.stop_worker()
+        self.assertTrue(any("つなぎ直しています" in l for l in lines), lines)
+        self.assertTrue(any("マイクにつなげません" in l for l in lines), lines)
+        i = max(n for n, l in enumerate(lines) if "マイクにつなげません" in l)
+        self.assertIn("聞いています…", lines[i + 1:])  # back to listening after the retry
+
+    def test_dispatch_failure_is_shown_without_the_heard_text(self):
+        def broken(text):
+            raise RuntimeError("busy")
+        with unittest.mock.patch.dict(speech._hooks, {"on_transcript": broken}), \
+                unittest.mock.patch.object(speech.voice, "stop", lambda: None):
+            speech._dispatch_active_text("ひみつの予定", {})
+        self.assertEqual(speech._state["last_event"], "dispatch_failed")
+        self.assertIn("送れなかった", speech._state["status_line"])
+        self.assertNotIn("ひみつ", speech._state["status_line"] + speech._state["error"])
+
 
 def _run_case(method_name):
     case = SpeechTest(method_name)
@@ -617,3 +697,15 @@ def test_two_stage_wake_and_oneshot_and_wake_wav_cue():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_winmm_add_buffer_failure_stops_the_stream_once():
+    _run_case("test_winmm_add_buffer_failure_stops_the_stream_once")
+
+
+def test_lost_mic_is_shown_and_reopened_with_backoff():
+    _run_case("test_lost_mic_is_shown_and_reopened_with_backoff")
+
+
+def test_dispatch_failure_is_shown_without_the_heard_text():
+    _run_case("test_dispatch_failure_is_shown_without_the_heard_text")
