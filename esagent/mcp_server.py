@@ -49,7 +49,7 @@ TOOLS = [
     },
     {
         "name": "update_task",
-        "description": "タスクを更新する。notes_append はメモに追記される。",
+        "description": "タスクを更新する。notes_append は日付付きの経過メモ（進み具合・決めたこと）に1件足す。メモ本文は変えない。",
         "inputSchema": {"type": "object", "properties": {
             "task_id": {"type": "integer"},
             "status": {"type": "string", "enum": list(db.STATUSES)},
@@ -140,8 +140,8 @@ TOOLS = [
 # The worker mode's tools, with descriptions cut to what a coding agent needs (#355).
 WORKER_DESCRIPTIONS = {
     "list_tasks": "タスク一覧（要約のみ）。project で絞り込み。",
-    "get_task": "タスク1件の詳細とメモ。",
-    "update_task": "タスク更新。notes_append はメモ追記。",
+    "get_task": "タスク1件の詳細・メモ・最近の経過メモ。",
+    "update_task": "タスク更新。notes_append は経過メモに1件追加。",
     "complete_handoff": "引き継ぎ（handoff_id）の結果を記録。",
     "hub_sync": ("並列作業の管制。claim=編集前に1回（衝突なら ok:false で止まる）、memo=他者への200字連絡、"
                  "heartbeat=延長、peers=稼働状況、release=完了時に1回。"),
@@ -221,6 +221,8 @@ def call_tool(name, args):
         t = db.get_task(args["task_id"])
         if t and t["read_only"]:
             t["source_file"] = db.source_file(t["id"])  # where it is completed (#184)
+        if t:
+            t["logs"] = [{"at": l["created_at"][:16], "body": l["body"]} for l in db.list_task_logs(t["id"], limit=20)]
         return t or {"error": "task not found"}
     if name == "add_task":
         if args.get("project"):

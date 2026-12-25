@@ -47,7 +47,7 @@ _DUE_HINT_RE = re.compile(r"\(=\d{4}-\d{2}-\d{2}\)|\d{4}-\d{2}-\d{2}|\d{1,2}[/�
                           r"ずら|延ば|早め|遅ら|それぞれ|ずつ|週|日")
 
 
-_NOTE_HINT_RE = re.compile(r"メモ|詳細|補足|追記|書き足|書いて|残して|付け加え|足して|加えて|内容")
+_NOTE_HINT_RE = re.compile(r"メモ|詳細|補足|追記|書き足|書いて|残して|付け加え|足して|加えて|内容|経過|進捗")
 
 
 _META_TITLE_RE = re.compile(r"関連タスク|タスクの開始|タスク$|内容(の)?(取り出し|取得|取り込)|取ってく")
@@ -278,9 +278,9 @@ def _apply_current(actions, cfg, user_text="", context_text=""):
             parts = ([f"タイトル: {old['title']} → {t['title']}"] if "title" in change else []) + \
                     ([f"締切 {t['due']}"] if "due" in change else []) + \
                     ([f"プロジェクト: {t['project']}"] if "project" in change else []) + \
-                    ([f"メモ追記: {change['notes_append']}"] if "notes_append" in change else [])
+                    ([f"経過メモ: {change['notes_append']}"] if "notes_append" in change else [])
             events.append(f"✎ #{t['id']} {t['title']} を更新しました（{' / '.join(parts)}）")
-            note = _due_time_note(t, user_text, t.get("notes")) if "due" in change else None
+            note = _due_time_note(t, user_text, f"{t.get('notes') or ''}\n{t.get('last_log') or ''}") if "due" in change else None
             if note:
                 events.append(note)
         elif kind == "complete_task":
@@ -388,13 +388,13 @@ def _intended_update(task, title, due, project, notes, said, own=None):
     echo = re.fullmatch(r"[\s。、!！]*(?:(?:未)?完了|済み?|未完了に戻[すしたま]*|変更しない.*|保留.*|そのまま.*|今のまま.*)[\s。、!！]*",
                         notes or "")
     # The model copies the instruction around the content: 「メモに図を一枚追加と書いて」 (#80).
-    notes = re.sub(r"^(?:メモ|詳細|補足)(?:に|へ|として|[:：])\s*", "", notes or "").strip()
+    notes = re.sub(r"^(?:経過メモ|経過|進捗|メモ|詳細|補足)(?:に|へ|として|[:：])\s*", "", notes or "").strip()
     notes = re.sub(r"\s*(?:と|って)(?:書いて|書く|追記して|残して|メモして)[。\s]*$", "", notes).strip()
     # The task's own name as its memo is an echo too: 「#1のタスクを週課の交換にして」 became a memo
     # 「週課交換」 instead of a rename (#88).
     echo = echo or re.sub(r"\s+", "", notes) == re.sub(r"\s+", "", task["title"] or "")
     if notes and not echo and (_NOTE_HINT_RE.search(said) or (named and _similarity(said, notes) >= 0.5)) \
-            and not (task["notes"] or "").rstrip().endswith(notes):
+            and (task.get("last_log") or "").strip() != notes and not (task["notes"] or "").rstrip().endswith(notes):
         change["notes_append"] = notes
     return change
 

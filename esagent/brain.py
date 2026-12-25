@@ -137,6 +137,8 @@ def _task_line(t, notes=False):
         line += f" ({', '.join(extra)})"
     if notes and t["notes"].strip():
         line += f"\n    メモ: {t['notes'].strip()[-200:]}"
+    if notes and (t.get("last_log") or "").strip():
+        line += f"\n    最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()[-120:]}"
     return line
 
 
@@ -1684,6 +1686,8 @@ def _lookup_flow(text, history):
             memo = (t["notes"] or "").strip()
             lines += [f"　メモ: {memo.splitlines()[0]}" if memo else "　メモ: 未設定"]
             lines += [f"　　{line}" for line in memo.splitlines()[1:]]
+            if (t.get("last_log") or "").strip():
+                lines.append(f"　最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()}")
     return "\n".join(lines)
 
 

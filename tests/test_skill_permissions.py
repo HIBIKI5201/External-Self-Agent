@@ -4,7 +4,7 @@ The model's tool calls are scripted, as in the issue's defence test: a wrong cal
 the tasks, whatever the model decides."""
 from unittest.mock import patch
 
-from support import Sandbox
+from support import Sandbox, task_log
 
 import db  # noqa: E402
 import llm  # noqa: E402
@@ -86,8 +86,8 @@ def test_only_named_tasks_and_allowed_fields_change():
         with patch.object(llm, "chat_tools", side_effect=model):
             skills._procedure(skill, f"#{a['id']} の締切は変えないで、メモに構成を足して", sb.cfg)
         a2, b2 = db.get_task(a["id"]), db.get_task(b["id"])
-        assert a2["due"] == "2099-01-10" and "構成は3章" in a2["notes"], a2
-        assert "牛乳" not in b2["notes"], b2
+        assert a2["due"] == "2099-01-10" and "構成は3章" in task_log(a2["id"]), a2
+        assert "牛乳" not in task_log(b2["id"]), b2
 
 
 def test_memo_text_does_not_grant_permission():

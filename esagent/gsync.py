@@ -167,6 +167,7 @@ def _delete_local(task_id):
     with db.connect() as con:
         row = con.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
         con.execute("DELETE FROM handoffs WHERE task_id = ?", (task_id,))
+        con.execute("DELETE FROM task_logs WHERE task_id = ?", (task_id,))
         con.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
     if row:  # a record in the chat, so a task never disappears silently (#194)
         db.add_message("notice", f"🗑 #{task_id} {row['title']} を Google で削除されたため消しました")
