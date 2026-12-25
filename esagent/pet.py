@@ -502,6 +502,13 @@ class Pet:
             mark = "🎙 " if ev.get("via") == "voice" else ""
             self.say(f"{mark}送信: {ev.get('said', '')}\nEs: {ev.get('reply', '')}", voice=False, record=False,
                      secs=max(6, len(ev.get("reply", "")) * 0.2), on_click=self._open_chat)
+        elif kind == "day_prompt":  # #308: the same offer as in the chat, answered by its buttons
+            if getattr(self, "asking", False):
+                return
+            offer_id = ev.get("offer_id")
+            buttons = [(o["label"], (lambda o=o: self._choose(offer_id, o))) for o in ev.get("options") or []]
+            self.say(ev.get("text") or "", buttons=buttons, kind="question", source="es", ukey=ev.get("key"),
+                     voice=False)
         elif kind == "reminder":
             self.say(ev.get("text") or f"⏰ {ev.get('title', 'リマインダー')}", secs=12,
                      kind="notice", source="reminder", ukey=ev.get("key"), voice=False)
@@ -547,6 +554,19 @@ class Pet:
 
     def _start(self):
         self._safe(lambda: api("/api/pomo", {"action": "start"}))
+
+    def _choose(self, offer_id, option):
+        """A button of an offer shown on the cat: answered as if pressed in the chat (#308)."""
+        def run():
+            try:
+                r = api("/api/chat", {"text": option["label"], "choice": {"offer_id": offer_id, "value": option["value"]}},
+                        timeout=15)
+                msg = r.get("reply") or ""
+            except Exception:
+                msg = "E.S. Agent のサーバーに届かなかった…"
+            if msg:
+                self.root.after(0, lambda: self.say(msg, secs=5, voice=False))
+        threading.Thread(target=run, daemon=True).start()
 
     def _open_chat(self):
         """Bring the chat window forward if it is open; otherwise open it."""
