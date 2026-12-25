@@ -6,6 +6,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 import unicodedata
 from contextlib import closing, contextmanager
 
@@ -863,10 +864,14 @@ def add_message(role, content, status=None):
         return cur.lastrowid
 
 
-def add_message_after(last_user_id, role, content):
+def add_message_after(last_user_id, role, content, deadline=None):
     """Store only while `last_user_id` is still the newest user message (None if a message came or the chat
-    was cleared): one statement, so nothing can be saved between the check and the write."""
+    was cleared): one statement, so nothing can be saved between the check and the write. deadline: a
+    time.monotonic() value checked once the write lock is held (waiting for it can take a while)."""
     with connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if deadline is not None and time.monotonic() > deadline:
+            return None
         import conversation_jobs as jobs
         request_id, revision = jobs.message_metadata()
         cur = con.execute(f"INSERT INTO messages(id, role, content, created_at, status, request_id, request_revision) "

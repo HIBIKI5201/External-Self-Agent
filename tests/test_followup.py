@@ -90,7 +90,9 @@ def test_no_note_without_depth_and_dropped_when_unchecked_or_stale():
                 assert len(db.recent_messages(50)) == before + 2
             # The conditional write itself: refused after a newer user message or a clear.
             last = db.add_message("user", "x")
-            assert db.add_message_after(last, "assistant", "ok")
+            import time
+            assert db.add_message_after(last, "assistant", "too late", time.monotonic() - 1) is None  # checked under the lock
+            assert db.add_message_after(last, "assistant", "ok", time.monotonic() + 60)
             db.add_message("user", "y")
             assert db.add_message_after(last, "assistant", "late") is None
             db.clear_messages()

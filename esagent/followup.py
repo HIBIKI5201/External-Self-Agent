@@ -92,7 +92,7 @@ def start(cfg, text, first, task_id, after_id):
                 return
             # Saved only if no user message came (and the chat was not cleared) since the question: the check
             # and the write are one statement, whoever stores messages and whatever lock they hold.
-            if db.add_message_after(after_id, "assistant", f"（さっきの「{text[:24]}」への補足）\n{note}") is None:
+            if db.add_message_after(after_id, "assistant", f"（さっきの「{text[:24]}」への補足）\n{note}", deadline) is None:
                 return
             m = _SENTENCE_RE.match(note)
             import voice
