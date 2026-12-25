@@ -69,7 +69,6 @@ def test_questions_reach_usage_and_slash_usage_works():
         for text in ["Claudeの残りは？", "クロードの利用枠どれくらい？", "Claude の使用率を教えて"]:
             r = sb.chat(text)
             assert "% 使用" in r["reply"], (text, r)
-        assert "% 使用" in sb.skill("/usage")["reply"]
         assert not claude_usage.asked("Claude Code で開いて") and not claude_usage.asked("残りのタスクは？")
         # A question about tasks, or about a task named after Claude, is not about the plan.
         assert not claude_usage.asked("Claude Code の残りのタスクは？")

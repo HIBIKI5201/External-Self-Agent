@@ -39,7 +39,7 @@ def _source(sb, **values):
 
 
 def _write(path, bp="false", afentis="false", text=None):
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:  # CRLF test data stays CRLF on Windows
         f.write(text if text is not None else TOML.format(bp=bp, afentis=afentis))
     st = os.stat(path)  # a new mtime even within the same tick, so the change is noticed
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
@@ -215,3 +215,68 @@ def test_other_directories_get_no_readme():
         path = _source(sb)  # WarframeDocument's TODO/data belongs to that repository
         linked_todos.run_once(sb.cfg)
         assert not os.path.exists(os.path.join(os.path.dirname(path), "README.md"))
+
+
+def test_a_broken_file_is_logged_once_until_it_changes():
+    """#354: the same unchanged broken file was read and warned about every minute."""
+    import logging
+    with Sandbox(copy_real=False) as sb:
+        path = _source(sb)
+        linked_todos.run_once(sb.cfg)
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        linked_todos.log.addHandler(handler)
+        try:
+            _write(path, text='[[items]]\nname = "Narin\n')
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "broken"
+            for _ in range(3):  # unchanged: not read again, not logged again, still shown
+                assert linked_todos.run_once(sb.cfg) == {}
+            assert linked_todos.status(sb.cfg)[0]["state"] == "broken"
+            assert linked_todos.run_once(sb.cfg, force=True)["WarframeDocument 装備"]["state"] == "broken"  # /sync says it
+            warnings = [r for r in records if r.levelno >= logging.WARNING]
+            assert len(warnings) == 1, [r.getMessage() for r in warnings]
+            assert "Narin" not in warnings[0].getMessage()  # no item text in the log
+
+            os.remove(path)  # missing is checked every time, but said once
+            for _ in range(3):
+                linked_todos.run_once(sb.cfg)
+            assert linked_todos.status(sb.cfg)[0]["state"] == "missing"
+            assert len([r for r in records if r.levelno >= logging.WARNING]) == 2
+
+            _write(path)  # fixed: read again and back to normal
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "ok"
+            assert linked_todos.status(sb.cfg)[0]["state"] == "ok"
+            assert len(_linked("Narin")) == 1
+        finally:
+            linked_todos.log.removeHandler(handler)
+
+
+def test_crlf_files_read_and_bare_cr_is_named():
+    with Sandbox(copy_real=False) as sb:
+        path = _source(sb)
+        _write(path, text=TOML.format(bp="false", afentis="false").replace("\n", "\r\n"))
+        assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "ok"
+        _write(path, text='[[items]]\rname = "Narin"\rdone = false\r')
+        r = linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]
+        assert r["state"] == "broken" and "CR だけ" in r["error"], r
+
+
+def test_an_unreadable_file_is_tried_again_without_a_change():
+    """Review of #354: permissions can come back with the same mtime and size."""
+    from unittest.mock import patch
+    with Sandbox(copy_real=False) as sb:
+        path = _source(sb)
+        real = linked_todos.read_items
+        calls = []
+
+        def locked(p):
+            calls.append(p)
+            if len(calls) < 3:
+                raise linked_todos.SourceError("unreadable", "読み取れません（PermissionError）")
+            return real(p)
+        with patch.object(linked_todos, "read_items", locked):
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "unreadable"
+            assert linked_todos.run_once(sb.cfg) == {}  # tried again, said once
+            assert linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]["state"] == "ok"
+        assert len(calls) == 3

@@ -40,6 +40,8 @@ def test_chat_window_visibility_handles_minimized_multiple_and_other_windows():
 def test_pet_hides_and_restores_without_rewriting_settings_or_replaying_bubbles():
     cat = pet.Pet.__new__(pet.Pet)
     cat.root = Mock()
+    cat.root.winfo_x.return_value = cat.root.winfo_y.return_value = 100  # PET-1 clamps to the work area
+    cat.w, cat.h = 96, 83
     cat._hidden = False
     cat.bubble = Mock()
     bubble = cat.bubble
@@ -67,6 +69,8 @@ def test_snooze_survives_the_chat_window_and_waits_for_it_to_close():
     cat back over a shown chat window (#251)."""
     cat = pet.Pet.__new__(pet.Pet)
     cat.root = Mock()
+    cat.root.winfo_x.return_value = cat.root.winfo_y.return_value = 100  # PET-1 clamps to the work area
+    cat.w, cat.h = 96, 83
     cat._hidden = False
     cat.bubble = None
     now = [1000.0]

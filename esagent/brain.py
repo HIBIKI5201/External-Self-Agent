@@ -1257,6 +1257,8 @@ def _should_fast_path(text, history, via=None):
         return False
     if _named_tasks(raw, db.list_tasks()):
         return False
+    if write_guard.analyze(raw, db.list_tasks(include_done=True)).hold:
+        return False  # 「実行しないで」「迷っている」: the router path answers that nothing was changed (#67)
     talking = db.get_setting("chat_mode", "work") == "talk"
     if talking or _TALK_START_RE.search(raw):
         return True

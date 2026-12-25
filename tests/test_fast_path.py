@@ -21,6 +21,7 @@ def test_fast_path_skips_router_and_uses_single_fast_call():
         assert brain._should_fast_path("レポート提出を完了にして", []) is False
         assert brain._should_fast_path("明日の予定ある？", []) is False
         assert brain._should_fast_path("新しいタスクを追加して", []) is False
+        assert brain._should_fast_path("案としてタイトルを変える話をしただけ。実行しないで", []) is False  # #67 hold
         assert brain._should_fast_path("うん", [{"role": "assistant", "content": "- 牛乳を買う"}]) is False
 
         prompt = brain._fast_responder_prompt(dt.date(2026, 12, 20), "今日ちょっと眠いなあ")
