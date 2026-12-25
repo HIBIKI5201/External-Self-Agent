@@ -8,7 +8,7 @@ for the day. When to speak is decided by code, at the breaks of the day (Iqbal &
   is not known, the first input between 18:00 and 21:00.
 
 Nothing is offered while the user is away (no input for AWAY_SECONDS, #284), while the focus timer
-runs, in talk mode, while Es is answering, or while another offer waits for its button. The day
+runs, right after small talk (CHAT_QUIET_SECONDS, #391), while Es is answering, or while another offer waits for its button. The day
 (05:00 boundary) and kind are stored, so a restart does not offer again. Three 「あとで」 in a row
 turn that kind off (as the admin setting does) and ask once whether to speak again.
 """
@@ -28,6 +28,7 @@ log = logging.getLogger("esagent.day_prompt")
 
 DAY_START_HOUR = 5
 AWAY_SECONDS = 120
+CHAT_QUIET_SECONDS = 600  # small talk in the last 10 minutes: Es does not break in with an offer (#391)
 LATER_LIMIT = 3
 MORNING_HOURS = (5, 14)
 EVENING_FALLBACK_HOURS = (18, 21)
@@ -76,13 +77,25 @@ def _save(kind, **changes):
     return st
 
 
+def _chatting(now=None):
+    """The latest reply was small talk, a little while ago. Replaces the old 雑談モード switch (#391)."""
+    last = db.recent_messages(1, roles=("assistant",))
+    if not last or last[-1].get("intent") != "chat":
+        return False
+    try:
+        at = dt.datetime.fromisoformat(last[-1]["created_at"])
+    except (TypeError, ValueError):
+        return False
+    return ((now or dt.datetime.now()) - at).total_seconds() < CHAT_QUIET_SECONDS
+
+
 def quiet_reason(cfg, idle):
     """Why nothing may be offered now, or None."""
     if idle >= AWAY_SECONDS:
         return "away"
     if pomodoro.state(cfg)["mode"] == "focus":
         return "focus"
-    if db.get_setting("chat_mode", "work") == "talk":
+    if _chatting():
         return "talk"
     if conversation_state.lock.locked():
         return "busy"

@@ -25,7 +25,7 @@ def test_reports_and_warmups_do_not_sync():
     with Sandbox(copy_real=False):
         quiet = ["/api/playback/state", "/api/playback/open", "/api/warm", "/api/es/said", "/api/listen/log",
                  "/api/listen/diag", "/api/pomo", "/api/bgm/sync", "/api/bgm/window", "/api/bgm", "/api/feedback",
-                 "/api/media", "/api/mode", "/api/voice", "/api/voice/say", "/api/pet/enabled",
+                 "/api/media", "/api/voice", "/api/voice/say", "/api/pet/enabled",
                  "/api/youtube/search", "/api/calendar/add", "/api/google/disconnect", "/api/handoffs/3/open"]
         woke = _posts(quiet)
         assert not any(woke.values()), [p for p, w in woke.items() if w]

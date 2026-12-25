@@ -91,7 +91,6 @@ def test_an_echo_reply_is_asked_again_then_replaced():
 @needs_llm
 def test_real_model_does_not_copy_context_notes():
     with Sandbox(copy_real=False) as sb:
-        db.set_setting("chat_mode", "talk")
         for line, source, kind in (("にゃー", "window", "murmur"), ("夜ふかし？ 無理しないでね。", "clock", "notice"),
                                    ("おつかれさま！ちょっと休憩しよ。", "timer", "notice"), ("なになに？", "pet", "murmur")):
             utterances.record(line, source=source, kind=kind)

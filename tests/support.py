@@ -64,8 +64,8 @@ def voicevox_ready(cfg=None):
 class Sandbox:
     """with Sandbox() as sb: sb.chat("..."), sb.skill("/tasks"), sb.llm_calls ..."""
 
-    def __init__(self, copy_real=True, mode="work"):
-        self.copy_real, self.mode = copy_real, mode
+    def __init__(self, copy_real=True):
+        self.copy_real = copy_real
         self.llm_calls = []
 
     def __enter__(self):
@@ -83,8 +83,7 @@ class Sandbox:
             con.execute("DELETE FROM messages")
             con.execute("DELETE FROM memories")
             con.execute("DELETE FROM settings WHERE key LIKE 'pending%' OR key LIKE 'snooze:%' "
-                        "OR key IN ('last_advice', 'chat_mode', 'conversation_game')")
-            con.execute("INSERT INTO settings(key, value) VALUES('chat_mode', ?)", (self.mode,))
+                        "OR key IN ('last_advice', 'chat_mode', 'pending_mode', 'conversation_game')")
         self.cfg = db.load_config()
         db.sync_projects(self.cfg)
 

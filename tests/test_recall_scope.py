@@ -63,7 +63,7 @@ def test_operation_explanation_receives_actual_notice_records():
 
 @needs_llm
 def test_recent_reason_summary_uses_user_statement():
-    with Sandbox(copy_real=False, mode='talk') as sb:
+    with Sandbox(copy_real=False) as sb:
         sb.chat('今日は友達に会えて嬉しかった')
         result = sb.chat('さっきの嬉しかった理由を短く言って')
         assert result['intent'] != 'recall' and '友達' in result['reply'], result

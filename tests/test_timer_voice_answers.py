@@ -135,7 +135,7 @@ def test_the_cat_takes_down_only_the_answered_question():
 def test_yes_to_the_break_question_answers_the_timer_not_an_older_offer():
     with Sandbox(copy_real=False) as sb:
         with patch.object(llm, "chat", side_effect=lambda cfg, m, schema=None, **k: "うん"):
-            assert sb.chat("雑談したい")["choices"]
+            assert sb.chat("話題を選びたい")["choices"]
         finish_break(sb, db.add_task("合成の資料"))
         r = answer(sb, "うん")
         assert r["intent"] == "es-reply" and pomodoro.state(sb.cfg)["mode"] == "focus", r

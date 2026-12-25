@@ -74,14 +74,12 @@ def test_clearing_the_chat_drops_the_candidate():
         assert _select(sb, offer)["reply"].startswith("いま有効な提案") and db.list_memories() == []
 
 
-def test_task_requests_and_other_offers_are_not_interrupted():
+def test_task_requests_are_not_interrupted():
     with Sandbox(copy_real=False) as sb:
         with patch.object(brain, "_route", return_value=("add", "", [{"type": "add_task", "title": "お茶を買う"}])), \
                 patch.object(brain, "_respond", return_value="追加したよ。"):
             r = sb.chat("お茶が好きだからお茶を買うを追加して")
         assert "覚えておこうか" not in r["reply"]
-        r = _talk(sb, "雑談したい。猫が好き")
-        assert r["choices"] and r["choices"]["options"][0]["label"] == "切り替える"
 
 
 def test_an_empty_memory_hides_nothing_and_a_save_request_gets_no_offer():

@@ -63,14 +63,3 @@ def test_unsorted_button_cancel_and_stated_project():
             sb.chat("買い物を未分類でいいから追加して")
         titles = {t["title"]: t["project"] for t in db.list_tasks()}
         assert titles["B社の説明会"] == "就活" and titles["買い物"] is None, titles
-
-
-def test_talk_mode_asks_only_with_a_similar_task():
-    with Sandbox(copy_real=False, mode="talk") as sb:
-        setup()
-        with model(add("散髪の予約")):
-            sb.chat("散髪の予約を追加して")
-        assert [t["project"] for t in db.list_tasks() if t["title"] == "散髪の予約"] == [None]
-        with model(add("週課のネットセル")):
-            r = sb.chat("週課のネットセルを追加して")
-        assert r["intent"] == "proposal" and not [t for t in db.list_tasks() if t["title"] == "週課のネットセル"], r

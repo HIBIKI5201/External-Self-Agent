@@ -33,7 +33,7 @@ SCRATCH_TABLES = {
     "llm_usage_events",   # LLM token & rate-limit cache; purged by usage_cache_days (USG-1)
     "input_daily",        # background count-only keyboard/mouse totals; never disturbs chat jobs
 }
-DURABLE_SETTINGS = {"pomo", "chat_mode", "pending_mode", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
+DURABLE_SETTINGS = {"pomo", "voice", "speech", "pet_enabled", "pet_chat", "conversation_game", "deleted_memory_sources",
                     "calendar_selected", "gcal_calendar_id", "companion_sessions", "companion_minutes",
                     "companion_day", "companion_today", "memory_declined", "profile_hidden", "profile_fixed",
                     "long_plans", "long_plans_declined"}

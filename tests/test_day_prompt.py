@@ -16,6 +16,11 @@ from support import Sandbox
 MORNING = dt.datetime(2026, 12, 25, 8, 30)
 
 
+def said(message_id, intent):
+    with db.connect() as con:
+        con.execute("UPDATE messages SET intent = ? WHERE id = ?", (intent, message_id))
+
+
 def _last_assistant():
     return [m for m in db.recent_messages(20) if m["role"] == "assistant"][-1]["content"]
 
@@ -44,9 +49,11 @@ def test_nothing_is_offered_when_away_focused_talking_busy_or_asked_or_out_of_ho
         assert day_prompt.due(sb.cfg, now=MORNING, idle=day_prompt.AWAY_SECONDS) is None
         assert day_prompt.due(sb.cfg, now=MORNING.replace(hour=15), idle=5) is None
         assert day_prompt.due(sb.cfg, now=MORNING.replace(hour=4), idle=5) is None
-        db.set_setting("chat_mode", "talk")
+        said(db.add_message("assistant", "いいね、猫かわいいよね。"), "chat")  # small talk just now (#391)
         assert day_prompt.due(sb.cfg, now=MORNING, idle=5) is None
-        db.set_setting("chat_mode", "work")
+        assert day_prompt._chatting(dt.datetime.now() + dt.timedelta(seconds=day_prompt.CHAT_QUIET_SECONDS + 1)) is False
+        said(db.add_message("assistant", "追加したよ。"), "add")
+        assert day_prompt._chatting() is False
         with patch.object(pomodoro, "state", lambda cfg: {"mode": "focus"}):
             assert day_prompt.due(sb.cfg, now=MORNING, idle=5) is None
         with conversation_state.lock:

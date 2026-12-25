@@ -85,10 +85,6 @@ header h1 span { color: var(--accent); }
 #lstatus i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
 #lstatus.ok i { background: var(--ok); } #lstatus.bad i { background: var(--warn); }
 .spacer { flex: 1; }
-#modesw { display: inline-flex; border: 1px solid var(--line); border-radius: 999px; padding: 2px; gap: 2px; }
-#modesw button { background: transparent; color: var(--muted); border-radius: 999px; padding: 3px 12px; font-size: 12.5px; }
-#modesw button.on { background: var(--accent); color: var(--accent-ink); }
-#modesw button:not(.on):hover { color: var(--ink); }
 header button { padding: 4px 10px; font-size: 12.5px; white-space: nowrap; }
 .popover-wrap { position: relative; }
 .popover-card {
@@ -298,10 +294,6 @@ body.hide-bar #scene #controls { display: none; }
 <body>
 <header>
   <h1 title="External Self Agent"><span>E.S.</span> Agent</h1>
-  <div id="modesw" role="group" aria-label="モード">
-    <button data-mode="work" title="タスク管理と相談。「何からやる？」で次の一歩を提案します">作業モード</button>
-    <button data-mode="talk" title="ただの会話。Es からタスクの話は振りません">雑談モード</button>
-  </div>
   <span class="spacer"></span>
   <div class="popover-wrap">
     <button id="status-pill-btn" type="button" class="ghost" aria-expanded="false" aria-controls="status-popover" title="接続・同期ステータス">接続状況 ▾</button>
@@ -500,10 +492,7 @@ function render() {
     : `<div class="empty">Es です。予定やタスク、困っていることを話しかけてください。<br>「/」でコマンド、コードの作業は Claude Code に引き継げます。</div>`;
   log.insertAdjacentHTML("beforeend", `<div id="live"></div>`);
   renderLive(atBottom);
-  document.querySelectorAll("#modesw [data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === (S.mode || "work")));
-  $("#input").placeholder = S.mode === "talk"
-    ? "雑談モード：なんでも話してね（タスクの追加・完了もできます）"
-    : "作業モード：例「金曜までにA社のES出す」「何からやる？」　/ でスキル";
+  $("#input").placeholder = "なんでも話してね。例「金曜までにA社のES出す」「何からやる？」　/ でスキル";
 
   $("#handoffs").innerHTML = S.handoffs.length ? S.handoffs.map((h) => {
     const pname = h.provider_name || "Claude Code";
@@ -931,11 +920,6 @@ $("#add").addEventListener("submit", async (e) => {
 
 document.addEventListener("click", async (e) => {
   const d = e.target.dataset;
-  if (d.mode && e.target.closest("#modesw")) {
-    if (d.mode === S.mode) return;
-    try { await api("/api/mode", { mode: d.mode }); } catch (err) { alert(err.message); }
-    return refresh();
-  }
   try {
     if (d.expand) { const id = +d.expand; openTasks.has(id) ? openTasks.delete(id) : openTasks.add(id); return render(); }
     if (d.fold !== undefined && e.target.closest("#tasks")) {

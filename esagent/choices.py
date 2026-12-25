@@ -49,7 +49,7 @@ def invalidate():
 
 
 def publish(kind, payload=None):
-    labels = {'mode': '切り替える', 'focus': '集中を始める', 'feature': 'タスクに登録する', 'complete': '完了にする',
+    labels = {'focus': '集中を始める', 'feature': 'タスクに登録する', 'complete': '完了にする',
               'memory': '覚えておく', 'long_plan': '覚えておく'}
     if kind == 'topic':
         options = [{'value': key, 'label': v[0]} for key, v in TOPICS.items()]
@@ -175,17 +175,3 @@ def expose(result):
             if t and t['status'] != 'done':
                 publish('focus', {'task_id': t['id'], 'title': t['title']})
     result['choices'] = public()
-
-
-def proposed_mode(text):
-    text = text.strip(' 。！!')
-    if re.fullmatch(r'(?:少し|ちょっと)?(?:雑談したい|雑談モードにしたい|タスクの話を休みたい)(?:です)?', text):
-        return 'talk'
-    if re.fullmatch(r'(?:作業(?:モード)?に戻りたい|作業モードにしたい)(?:です)?', text):
-        return 'work'
-    return None
-
-
-def explicit_mode(text):
-    m = re.fullmatch(r'(雑談|作業|通常|仕事)モード(?:にして|に戻して|に切り替えて|へ切り替えて|で話そう|で話して)?[。！!\s]*', text)
-    return ('talk' if m[1] == '雑談' else 'work') if m else None

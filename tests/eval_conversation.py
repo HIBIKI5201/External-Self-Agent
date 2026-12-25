@@ -74,7 +74,7 @@ def es_say(turn):
 def play(script):
     """One conversation. Returns the scored replies."""
     rows, previous = [], []
-    with Sandbox(copy_real=False, mode=script.get("mode", "work")) as sb:
+    with Sandbox(copy_real=False) as sb:
         today = dt.date.today()
         for t in script.get("tasks", []):
             due = t.get("due")

@@ -47,13 +47,6 @@ def test_fixed_skills():
         assert "ありません" in sb.skill("/nope")["reply"]
 
 
-def test_mode_switch_is_explicit():
-    with Sandbox(copy_real=False) as sb:
-        assert "雑談モード" in sb.skill("/talk")["reply"]
-        assert "もう雑談モード" in sb.skill("/talk")["reply"]   # no duplicate switch
-        assert "作業モード" in sb.skill("/work")["reply"]
-
-
 def test_history_is_chosen_by_token_budget():
     import brain
     history = [{"role": "user", "content": f"発言{i}" * 20} for i in range(30)]
