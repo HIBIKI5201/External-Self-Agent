@@ -10,7 +10,7 @@ const ctx = vm.createContext({
   localStorage: {getItem: (k) => stored[k] ?? null, setItem: (k, v) => { stored[k] = v; }},
   esc: (s) => String(s).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c])),
 });
-vm.runInContext(code + '\nthis.folded = folded; this.saveFolded = saveFolded; this.groupHtml = groupHtml;', ctx);
+vm.runInContext(code + '\nthis.folded = folded; this.saveFolded = saveFolded; this.groupHtml = groupHtml; this.treeGroups = treeGroups;', ctx);
 const row = (t) => `<row ${t.id}>`;
 const tasks = [{id: 1, status: 'todo', due: '2026-10-15'}, {id: 2, status: 'doing', due: ''}, {id: 3, status: 'todo', due: '2026-10-20'}];
 
@@ -33,4 +33,28 @@ const again = vm.createContext({localStorage: {getItem: (k) => stored[k] ?? null
 vm.runInContext(code + '\nthis.folded = folded;', again);
 assert(again.folded.has('Warframe'));
 assert(ctx.groupHtml('A"B', tasks, row, '2026-10-15').includes('data-fold="A&quot;B"'));
+
+// The project tree (#397): a child's tasks sit under its parent; folding the parent hides the child and
+// counts its tasks; a project with no task in it or below it is not shown.
+ctx.folded.clear();
+const projects = [
+  {id: 1, name: '就活', parent_id: null, depth: 0},
+  {id: 2, name: 'ES', parent_id: 1, depth: 1},
+  {id: 3, name: '面接', parent_id: 1, depth: 1},
+  {id: 4, name: 'Warframe', parent_id: null, depth: 0},
+];
+const tt = [{id: 10, project_id: 2, project: 'ES', status: 'todo', due: '2026-10-01'},
+            {id: 11, project_id: 4, project: 'Warframe', status: 'todo', due: ''},
+            {id: 12, project_id: null, project: null, status: 'todo', due: ''},
+            {id: 13, project_id: 9, project: 'しまった', status: 'todo', due: ''}];
+let tree = ctx.treeGroups(tt, projects, row, '2026-10-15');
+assert(tree.includes('data-fold="就活"'), 'a parent with tasks only below it is shown');
+assert(tree.indexOf('data-fold="就活"') < tree.indexOf('data-fold="ES"') && tree.indexOf('<row 10>') > tree.indexOf('data-fold="ES"'));
+assert(!tree.includes('data-fold="面接"'), 'a project with no tasks is left out');
+assert(/class="group sub"[^>]*margin-left:12px/.test(tree), 'a child is indented');
+assert(tree.includes('data-fold="未分類"') && tree.includes('data-fold="しまった"'), 'unclassified and unlisted projects still show');
+ctx.folded.add('就活');
+tree = ctx.treeGroups(tt, projects, row, '2026-10-15');
+assert(!tree.includes('data-fold="ES"') && !tree.includes('<row 10>'), 'a folded parent hides its children');
+assert(tree.includes('（1）') && tree.includes('class="soon"'), "a folded parent counts and warns for its children's tasks");
 console.log('task fold tests passed');

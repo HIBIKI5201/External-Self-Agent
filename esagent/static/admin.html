@@ -88,7 +88,14 @@ legend { font-weight: 600; padding: 0 6px; }
 .proj .row { display: flex; gap: 8px; align-items: center; }
 .proj .row span.msg { font-size: 12px; }
 .proj .row span.msg.ok { color: var(--ok); } .proj .row span.msg.bad { color: var(--warn); }
-#projfilter { display: flex; gap: 8px; align-items: center; }
+#projfilter { display: flex; gap: 14px; align-items: center; }
+#projfilter label { display: flex; gap: 6px; align-items: center; }
+.proj.child { border-left: 3px solid var(--line); }
+.proj.archived { opacity: .6; }
+.proj .namerow { display: grid; grid-template-columns: 1fr 220px; gap: 8px; }
+.proj select { font: inherit; font-size: 13px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+.proj h3 .count { font-weight: normal; font-size: 12px; }
+#projnew { border-style: dashed; }
 #savebar { display: flex; align-items: center; gap: 12px; position: sticky; bottom: 0; padding: 10px 0; background: var(--bg); }
 #msg.ok { color: var(--ok); } #msg.bad { color: var(--warn); }
 
@@ -131,7 +138,16 @@ dialog pre { white-space: pre-wrap; word-break: break-word; max-height: 70vh; ov
     <div class="wrap">
       <p class="muted">プロジェクトの<b>説明</b>は、相談・/morning・判定のときにモデルへ渡します。「就活」のような大きなくくりほど、中身を書いておくと伝わります。
         <b>関連フォルダ</b>は Claude Code に引き継ぐときの作業フォルダにもなり、「説明を自動で作る」はそのフォルダの README / AGENTS.md から下書きを作ります（保存するまで反映されません）。</p>
-      <label id="projfilter" class="muted"><input type="checkbox" id="showunity"> Unity プロジェクトも表示</label>
+      <div id="projnew" class="proj">
+        <h3>新しいプロジェクト</h3>
+        <div class="namerow"><input type="text" id="newname" placeholder="名前（例: ポートフォリオ）" maxlength="60">
+          <select id="newparent" title="親プロジェクト"></select></div>
+        <textarea id="newdesc" placeholder="説明（あとからでも書けます）"></textarea>
+        <input type="text" id="newfolder" placeholder="関連フォルダ（なくてもよい）">
+        <div class="row"><button class="primary" type="button" id="newsave">作る</button><span class="msg" id="newmsg"></span></div>
+      </div>
+      <div id="projfilter" class="muted"><label><input type="checkbox" id="showunity"> Unity プロジェクトも表示</label>
+        <label><input type="checkbox" id="showarchived"> アーカイブも表示</label></div>
       <div id="projlist"></div>
     </div>
   </section>
@@ -270,17 +286,46 @@ $("#form").addEventListener("submit", async (ev) => {
 });
 
 // ---- projects ----
+// Projects the user makes and arranges (#397): name, parent, description, folder, archive.
+let allProjects = [];
+
+function parentOptions(sel, current, self) {
+  // A project cannot sit under itself or one of its descendants.
+  const banned = new Set();
+  if (self) {
+    banned.add(self.id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const p of allProjects) if (p.parent_id && banned.has(p.parent_id) && !banned.has(p.id)) { banned.add(p.id); grew = true; }
+    }
+  }
+  sel.replaceChildren(el("option", { value: "" }, "親なし（いちばん上）"),
+    ...allProjects.filter((p) => !banned.has(p.id) && !p.archived)
+      .map((p) => el("option", { value: String(p.id) }, "　".repeat(p.depth) + p.name)));
+  sel.value = current ? String(current) : "";
+}
+
 function projectCard(p) {
+  const name = el("input", { type: "text", value: p.name, maxLength: 60, title: "名前" });
+  const parent = el("select", { title: "親プロジェクト" });
+  parentOptions(parent, p.parent_id, p);
   const desc = el("textarea", { value: p.description || "", placeholder: "例: C:\\HIBIKI_5201 配下の就活用リポジトリ（プロフィール・ポートフォリオ・ロゴ・名刺・技術ブログ）の作業" });
   const folder = el("input", { type: "text", value: p.folder || "", placeholder: "関連フォルダ（例: C:\\HIBIKI_5201）" });
   const msg = el("span", { className: "msg" });
   const show = (cls, text) => { msg.className = "msg " + cls; msg.textContent = text; };
   const save = el("button", { className: "primary", type: "button" }, "保存");
   const draft = el("button", { type: "button" }, "説明を自動で作る");
+  const archive = el("button", { type: "button", title: p.archived ? "一覧に戻す" : "未完了のタスクがないときだけ。タスクと Google のリストは残ります" },
+    p.archived ? "一覧に戻す" : "アーカイブ");
+  if (p.kind === "unity") { name.readOnly = true; name.title = "Unity のフォルダから自動で登録したので、名前はフォルダ名のままです"; }
   save.addEventListener("click", async () => {
+    const body = { id: p.id, description: desc.value, folder: folder.value, parent: parent.value };
+    if (name.value.trim() !== p.name) body.name = name.value;
     try {
-      await api("/api/admin/project", { id: p.id, description: desc.value, folder: folder.value });
+      await api("/api/admin/project", body);
       show("ok", "保存しました");
+      await loadProjects();
     } catch (err) { show("bad", err.message); }
   });
   draft.addEventListener("click", async () => {
@@ -292,17 +337,42 @@ function projectCard(p) {
     } catch (err) { show("bad", err.message); }
     draft.disabled = false;
   });
-  return el("div", { className: "proj" },
-    el("h3", {}, p.name, el("span", { className: "muted" }, p.kind)), desc, folder,
-    el("div", { className: "row" }, save, draft, msg));
+  archive.addEventListener("click", async () => {
+    try {
+      await api("/api/admin/project", { id: p.id, archived: !p.archived });
+      await loadProjects();
+    } catch (err) { show("bad", err.message); }
+  });
+  const card = el("div", { className: "proj" + (p.depth ? " child" : "") + (p.archived ? " archived" : "") },
+    el("h3", {}, p.path, el("span", { className: "muted" }, p.kind),
+      el("span", { className: "muted count" }, `未完了 ${p.open_tasks} 件${p.archived ? "・アーカイブ中" : ""}`)),
+    el("div", { className: "namerow" }, name, parent), desc, folder,
+    el("div", { className: "row" }, save, draft, archive, msg));
+  card.style.marginLeft = `${Math.min(p.depth, 4) * 24}px`;
+  return card;
 }
 
 async function loadProjects() {
-  const { projects } = await api("/api/admin/projects");
+  const { projects } = await api("/api/admin/projects" + ($("#showarchived").checked ? "?archived=1" : ""));
+  allProjects = projects;
   const all = $("#showunity").checked;
-  $("#projlist").replaceChildren(...projects.filter((p) => all || p.kind !== "unity").map(projectCard));
+  // A Unity project is shown when asked, or when it sits under another project.
+  $("#projlist").replaceChildren(...projects.filter((p) => all || p.kind !== "unity" || p.parent_id).map(projectCard));
+  const keep = $("#newparent").value;
+  parentOptions($("#newparent"), keep);
 }
 $("#showunity").addEventListener("change", loadProjects);
+$("#showarchived").addEventListener("change", loadProjects);
+$("#newsave").addEventListener("click", async () => {
+  const msg = $("#newmsg");
+  try {
+    const p = await api("/api/admin/project/create", { name: $("#newname").value, parent: $("#newparent").value,
+      description: $("#newdesc").value, folder: $("#newfolder").value });
+    msg.className = "msg ok"; msg.textContent = `「${p.path}」を作りました`;
+    $("#newname").value = $("#newdesc").value = $("#newfolder").value = "";
+    await loadProjects();
+  } catch (err) { msg.className = "msg bad"; msg.textContent = err.message; }
+});
 
 loadTables().catch((err) => { $("#grid").textContent = "読み込めませんでした: " + err.message; });
 </script>

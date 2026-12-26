@@ -220,6 +220,8 @@ aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; co
 .group .name .gname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .group .name .count { color: var(--muted); font-weight: 400; flex: none; }
 .group .name .soon { color: var(--warn); flex: none; }
+.group.sub { margin-left: 12px; padding-left: 8px; border-left: 2px solid var(--line, #8883); }
+.group .name .gparent { color: var(--muted); font-weight: 400; flex: none; }
 .task { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: start; padding: 5px 0; border-bottom: 1px dashed var(--line); }
 .task input[type=checkbox] { margin-top: 4px; accent-color: var(--accent); }
 .task .title { word-break: break-word; }
@@ -251,6 +253,7 @@ form#add input, form#add select {
   background: var(--bg); color: var(--ink); min-width: 0; max-width: 100%;
 }
 form#add button { grid-column: 1 / -1; min-width: 0; max-width: 100%; }
+form#add input[name=newproject] { grid-column: 1 / -1; }
 details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-top: 14px; }
 
 /* A narrow window (#278): the task column and the timer bar can be hidden from the header,
@@ -390,6 +393,7 @@ body.hide-bar #scene #controls { display: none; }
           <input name="title" placeholder="タスク名" required>
           <select name="project"></select>
           <input name="due" type="date">
+          <input name="newproject" placeholder="新しいプロジェクトの名前" maxlength="60" hidden>
           <button type="submit">追加</button>
         </form>
       </section>
@@ -489,16 +493,50 @@ function today() { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTime
 // Categories of the task list can be folded (#173). Only a screen preference, so it stays in this browser.
 const folded = (() => { try { return new Set(JSON.parse(localStorage.getItem("es.folded") || "[]")); } catch { return new Set(); } })();
 const saveFolded = () => { try { localStorage.setItem("es.folded", JSON.stringify([...folded])); } catch {} };
-function groupHtml(name, ts, row, t0) {
+const NEW_PROJECT = "__new_project__";  // the task form's 「＋ 新しいプロジェクト…」 (#397)
+
+// opts (#397): depth = how deep a child project sits; all = its own and its descendants' tasks,
+// which a folded parent counts and checks for due dates (its children are folded with it).
+function groupHtml(name, ts, row, t0, opts = {}) {
   const shut = folded.has(name);
+  const all = opts.all || ts;
   // A folded category still shows that a task in it is due today or overdue, so it is not missed.
-  const soon = shut && ts.some((t) => t.status !== "done" && t.due && t.due <= t0);
-  return `<div class="group${shut ? " folded" : ""}"><div class="name">` +
+  const soon = shut && all.some((t) => t.status !== "done" && t.due && t.due <= t0);
+  return `<div class="group${shut ? " folded" : ""}${opts.depth ? " sub" : ""}"` +
+    `${opts.depth ? ` style="margin-left:${Math.min(opts.depth, 4) * 12}px"` : ""}><div class="name">` +
     `<button type="button" class="fold" data-fold="${esc(name)}" aria-expanded="${shut ? "false" : "true"}" ` +
     `title="${shut ? "開く" : "畳む"}">${shut ? "▸" : "▾"}</button><span class="gname">${esc(name)}</span>` +
-    (shut ? `<span class="count">（${ts.length}）</span>` : "") +
+    (shut ? `<span class="count">（${all.length}）</span>` : "") +
     (soon ? `<span class="soon" title="今日まで・締切を過ぎたタスクがあります">⚠</span>` : "") +
     `</div>${shut ? "" : ts.map(row).join("")}</div>`;
+}
+
+// The task list follows the project tree (#397): a child project's tasks sit under its parent, and a
+// folded parent hides its children. A project with no task in it or below it is not shown.
+function treeGroups(tasks, projects, row, t0) {
+  const byId = new Map(projects.map((p) => [p.id, p]));
+  const own = new Map();
+  const loose = {};  // tasks of a project not in the list (archived or hidden), by name
+  for (const t of tasks) {
+    if (t.project_id && byId.has(t.project_id)) (own.get(t.project_id) || own.set(t.project_id, []).get(t.project_id)).push(t);
+    else (loose[t.project || "未分類"] ??= []).push(t);
+  }
+  const below = new Map();  // a project's own and descendants' tasks
+  for (const p of [...projects].reverse()) {  // children come after their parents in the list
+    const mine = [...(own.get(p.id) || []), ...(below.get(p.id) || [])];
+    below.set(p.id, mine);
+    if (p.parent_id && byId.has(p.parent_id)) below.set(p.parent_id, [...(below.get(p.parent_id) || []), ...mine]);
+  }
+  const html = [];
+  const hidden = new Set();
+  for (const p of projects) {
+    const all = below.get(p.id) || [];
+    if (!all.length || (p.parent_id && hidden.has(p.parent_id))) { hidden.add(p.id); continue; }
+    if (folded.has(p.name)) hidden.add(p.id);
+    html.push(groupHtml(p.name, own.get(p.id) || [], row, t0, { depth: p.depth, all }));
+  }
+  for (const [name, ts] of Object.entries(loose)) html.push(groupHtml(name, ts, row, t0));
+  return html.join("");
 }
 
 function render() {
@@ -537,8 +575,6 @@ function render() {
     </div>`;
   }).join("") : `<div class="task"><span></span><span class="meta">なし</span></div>`;
 
-  const groups = {};
-  for (const t of S.tasks) (groups[t.project || "未分類"] ??= []).push(t);
   const t0 = today();
   const row = (t) => `
     <div class="task ${t.status === "done" ? "done" : ""}">
@@ -563,15 +599,19 @@ function render() {
             <button data-addlog="${t.id}">記録</button></div></div>
       </div>` : ""}
     </div>`;
-  $("#tasks").innerHTML = Object.keys(groups).length
-    ? Object.entries(groups).map(([name, ts]) => groupHtml(name, ts, row, t0)).join("")
+  $("#tasks").innerHTML = S.tasks.length
+    ? treeGroups(S.tasks, S.projects, row, t0)
     : `<div class="meta">まだタスクはありません</div>`;
   $("#done").innerHTML = S.done.map(row).join("");
 
   const sel = $("#add select");
   const cur = sel.value;
-  sel.innerHTML = `<option value="">プロジェクトなし</option>` + S.projects.map((p) => `<option>${esc(p.name)}</option>`).join("");
+  // Indented by the project tree; the last choice makes a project right here (#397).
+  sel.innerHTML = `<option value="">プロジェクトなし</option>` +
+    S.projects.map((p) => `<option value="${esc(p.name)}">${"　".repeat(p.depth || 0)}${esc(p.name)}</option>`).join("") +
+    `<option value="${NEW_PROJECT}">＋ 新しいプロジェクト…</option>`;
   sel.value = cur;
+  if (sel.value !== cur) sel.value = "";
 }
 
 // TODO files read from other repositories (AS-18): where from, when, and what went wrong.
@@ -946,13 +986,27 @@ $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#send").requestSubmit(); }
 });
 
+$("#add select").addEventListener("change", (e) => {
+  const box = $("#add input[name=newproject]");
+  box.hidden = e.target.value !== NEW_PROJECT;
+  box.required = !box.hidden;
+  if (!box.hidden) box.focus();
+});
 $("#add").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
+  let project = f.get("project");
   // A failure says why and keeps what was typed (#249).
-  try { await api("/api/tasks", { title: f.get("title"), project: f.get("project"), due: f.get("due") }); }
-  catch (err) { window.Es?.say("追加できなかった… " + err.message, { ms: 6000 }); return; }
+  try {
+    if (project === NEW_PROJECT) project = (await api("/api/admin/project/create", { name: f.get("newproject") })).name;
+    await api("/api/tasks", { title: f.get("title"), project, due: f.get("due") });
+  } catch (err) { window.Es?.say("追加できなかった… " + err.message, { ms: 6000 }); return; }
   e.target.title.value = ""; e.target.due.value = "";
+  if (f.get("project") === NEW_PROJECT) {
+    e.target.newproject.value = ""; e.target.newproject.hidden = true; e.target.newproject.required = false;
+    e.target.project.innerHTML += `<option value="${esc(project)}">${esc(project)}</option>`;
+    e.target.project.value = project;
+  }
   refresh();
 });
 

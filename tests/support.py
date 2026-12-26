@@ -192,6 +192,9 @@ class FakeTasks:
             self.lists[i] = {"id": i, "title": body["title"]}
             self.tasks[i] = {}
             return self.lists[i]
+        if len(p) == 4 and p[:3] == ["users", "@me", "lists"] and method == "PATCH":  # a list's title (#397)
+            self.lists[p[3]].update(body)
+            return self.lists[p[3]]
         lid = p[1]
         if len(p) == 3 and method == "GET":
             since = (params or {}).get("updatedMin")  # RFC 3339 in UTC compares as text

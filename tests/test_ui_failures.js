@@ -12,7 +12,7 @@ const handlers = {};
 const form = {addEventListener: (kind, fn) => { handlers.add = fn; }};
 const doc = {addEventListener: (kind, fn) => { handlers[kind] = fn; }};
 const ctx = vm.createContext({
-  $: () => form, document: doc, api: call, refresh: () => { refreshed++; },
+  $: () => form, document: doc, api: call, refresh: () => { refreshed++; }, NEW_PROJECT: '__new_project__',
   FormData: function (target) { this.get = (k) => target[k].value; },
   window: {Es: {say: (text) => said.push(text)}},
 });

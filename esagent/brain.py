@@ -151,7 +151,9 @@ def _task_line(t, notes=False):
 
 def _router_prompt(today, reply=False):
     notes = {p["name"]: p["description"].strip()[:60] for p in projects.described()}
-    project_names = ", ".join(f"{p['name']} (= {notes[p['name']]})" if p["name"] in notes else p["name"]
+    # A child project says its parent (#397): 「ES (in 就活)」.
+    project_names = ", ".join(p["name"] + (f" (in {p['parent']})" if p.get("parent") else "")
+                              + (f" (= {notes[p['name']]})" if p["name"] in notes else "")
                               for p in db.list_projects())
     task_lines = "\n".join(_task_line(t) for t in db.list_tasks()) or "(none)"
     friday = (today + dt.timedelta(days=(4 - today.weekday()) % 7)).isoformat()
