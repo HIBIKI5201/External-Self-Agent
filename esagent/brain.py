@@ -17,6 +17,7 @@ import db
 import llm
 import memory_offer
 import long_plans
+import mcp_tasks_chat
 import voice
 import projects
 import recurring
@@ -2176,6 +2177,11 @@ def _fixed_es_reply(t):
     return Fixed(reply, "es-reply", _mark_voice(records) if t.via == "voice" else records)
 
 
+def _fixed_mcp_tasks(t):
+    listed = mcp_tasks_chat.answer(t.text, t.history)  # by where a task came from and its state (#400)
+    return Fixed(listed, "lookup", clear=True) if listed else None
+
+
 def _fixed_long_plans(t):
     listed = long_plans.answer(t.text)  # 「長期の目標は？」「目標の2番を消して」 (#157)
     return Fixed(listed, "long_plans") if listed else None
@@ -2406,6 +2412,7 @@ FIXED_REPLIES = (
     ("game", _fixed_game),                        # しりとり (conversation_game)
     ("es_reply", _fixed_es_reply),                # 「終わったよ」 to Es's own question (#139)
     ("wake", _fixed_wake),                        # bare wake-word call（「えす。」「ねえエス」「Es」）
+    ("mcp_tasks", _fixed_mcp_tasks),              # 「MCP に登録された進行中のタスクは？」 (#400)
     ("long_plans", _fixed_long_plans),            # 「長期の目標は？」「目標の2番を消して」 (#157)
     ("schedule", _fixed_schedule),                # 「明日の予定は？」 (#157)
     ("calendar_add", _fixed_calendar_add),        # 「11/22の予定にXを追加して」 (#287)

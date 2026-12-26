@@ -37,6 +37,9 @@ TABLE = (
     ("資料の修正、今日はやる気でないから明日にする", "model"),
     # #193: asking for the schedule.
     ("明日の予定は？", "schedule"),
+    # #400: tasks other AIs registered through Es's MCP server, by where they came from.
+    ("MCP に登録された進行中のタスクは？", "mcp_tasks"),
+    ("MCP サーバーを直して", "model"),
     # #157: the long-term plans kept from conversation, before the calendar's own events.
     ("長期の予定は？", "long_plans"),
     ("目標の2番を消して", "long_plans"),
