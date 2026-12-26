@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import db
 import llm
+import mcp_tasks_chat
 from support import Sandbox
 
 
@@ -62,6 +63,54 @@ def test_a_project_named_mcp_is_asked_first_and_the_answer_keeps_the_condition()
         assert "連携の設計" in r["reply"] and "MCP で入った実装作業" not in r["reply"], r["reply"]
 
 
+def test_the_chosen_target_carries_to_the_next_question_and_other_talk_ends_the_question():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        db.create_project("MCP連携")
+        db.add_task("連携の設計", project="MCP連携")
+        db.add_task("連携の完了した作業", project="MCP連携", status="done")
+        _mixed()
+        sb.chat("MCP のタスクは？")
+        r = sb.chat("MCP連携の方")
+        assert "連携の設計" in r["reply"], r["reply"]
+        r = sb.chat("じゃあ完了したのは？")  # still the project, though the answer said MCP
+        assert "連携の完了した作業" in r["reply"] and "MCP で入った完了済みの作業" not in r["reply"], r["reply"]
+        # A new request while the question waits is not an answer to it.
+        sb.chat("MCP の進行中のタスクは？")
+        assert mcp_tasks_chat.answer("MCP サーバーを直して", []) is None
+        assert not db.get_setting(mcp_tasks_chat.PENDING)
+        sb.chat("MCP のタスクは？")
+        assert mcp_tasks_chat.answer("Claude の残りは？", []) is None
+        # /clear drops a question left waiting.
+        sb.chat("MCP の進行中のタスクは？")
+        db.clear_messages()
+        assert not db.get_setting(mcp_tasks_chat.PENDING)
+
+
+def test_a_project_named_just_mcp_is_still_asked_about():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        db.create_project("MCP")
+        _mixed()
+        r = sb.chat("MCP の進行中のタスクは？")
+        assert "「MCP」プロジェクト" in r["reply"] and "？" in r["reply"], r["reply"]
+        r = sb.chat("Es の MCP に登録された方")
+        assert "MCP で入った実装作業" in r["reply"], r["reply"]
+
+
+def test_state_is_filtered_before_the_limit():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        old = db.add_task("いちばん古い進行中", status="doing", source="mcp")
+        for i in range(105):
+            db.add_task(f"未着手 {i}", source="mcp")
+        db.add_task("完了した 1 件", status="done", source="mcp")
+        assert old
+        r = sb.chat("MCP に登録された完了したタスクは？")
+        assert "完了した 1 件" in r["reply"] and "1 件:" in r["reply"], r["reply"]
+        r = sb.chat("MCP に登録された進行中のタスクを全部見せて")  # 全部 keeps 進行中
+        assert "いちばん古い進行中" in r["reply"] and "未着手 0" not in r["reply"], r["reply"]
+        r = sb.chat("MCP に登録された未完了のタスクは？")
+        assert "106 件" in r["reply"] and "ほかに 86 件" in r["reply"], r["reply"]
+
+
 def test_a_read_failure_is_said_as_one():
     with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model), \
             patch.object(db, "list_mcp_tasks", side_effect=RuntimeError("disk I/O error")):
@@ -70,7 +119,7 @@ def test_a_read_failure_is_said_as_one():
 
 
 def test_requests_about_mcp_are_not_this_question():
-    import mcp_tasks_chat
     with Sandbox(copy_real=False):
-        for text in ("MCP サーバーを直して", "MCP にタスクを追加して", "MCP って便利だね"):
+        for text in ("MCP サーバーを直して", "MCP にタスクを追加して", "MCP って便利だね",
+                     "MCP に登録された「調査」のタスクを未完了に戻して"):
             assert mcp_tasks_chat.answer(text, []) is None, text

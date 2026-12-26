@@ -14,24 +14,36 @@ import db
 _MCP_RE = re.compile(r"MCP|ＭＣＰ|エムシーピー", re.I)
 _ASK_RE = re.compile(r"タスク|やること|もの|の[？?]?$|一覧|リスト|件|何|なに|どれ|ある|教えて|見せて|出して|知りたい|[？?]")
 # A request to change something (or to work on the MCP server itself) is not this question.
-_WRITE_RE = re.compile(r"(?:追加|登録|作成|削除|変更|完了に)して|消して|直して|修正|実装|作って|つないで|設定して|再起動")
+_WRITE_RE = re.compile(r"(?:追加|登録|作成|削除|変更|完了に|再開)して|消して|戻して|戻す|直して|修正|実装|作って"
+                       r"|つないで|設定して|再起動|開始して|始めて")
 _DOING_RE = re.compile(r"進行中|着手(?:中|済み)|やってる|作業中|取りかかって|取り掛かって")
 _DONE_RE = re.compile(r"(?<!未)完了(?!に)|終わった|done", re.I)
-_ALL_RE = re.compile(r"全部|すべて|全て|未完了|残り|残って")
-_PICK_MCP_RE = re.compile(r"MCP|ＭＣＰ|登録|Es|エス|経由|から入|AI|Claude|クロード|前者|最初|1つ目|一つ目|1番", re.I)
-_PICK_PROJECT_RE = re.compile(r"プロジェクト|後者|2つ目|二つ目|2番")
+_OPEN_RE = re.compile(r"未完了|残り|残って|終わってない")
+# Where the task came from, said outright (not just the letters MCP, which a project name may share).
+_SOURCE_RE = re.compile(r"登録|経由|から入|Es\s*の\s*(?:MCP|ＭＣＰ)|エスの\s*(?:MCP|ＭＣＰ)", re.I)
+_PICK_SOURCE_RE = re.compile(r"^(?:前者|最初|1つ目|一つ目|1番|MCP|ＭＣＰ)(?:の方|のほう|で)?[。！!]?$", re.I)
+_PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)(?:の方|のほう|で)?[。！!]?$|プロジェクトの(?:方|ほう)")
 _CONTINUE_RE = re.compile(r"^(?:じゃあ|では|なら|で)?[、,\s]*(?:それの|その中の|そのうち)?(?:進行中|着手中|完了|終わった|未完了|全部|残り)")
-PENDING = "pending_mcp_tasks"  # the question asked back, as JSON (SCRATCH: conversation_jobs)
+PENDING = "pending_mcp_tasks"  # the question asked back, as JSON (SCRATCH: conversation_jobs; cleared by /clear)
 LIMIT = 20
 _LABELS = {"todo": "未着手", "doing": "進行中", "delegated": "AI に引き継ぎ中", "done": "完了"}
+_STATUSES = {"doing": ("doing",), "open": ("todo", "doing", "delegated"), "done": ("done",)}
+_WHAT = {"doing": "進行中の", "open": "未完了の", "done": "完了した"}
+_SOURCE_HEAD = "MCP で登録された"
 
 
-def _state(text):
+def _state(text, default="open"):
     if _DONE_RE.search(text):
         return "done"
-    if _DOING_RE.search(text) and not _ALL_RE.search(text):
+    if _DOING_RE.search(text):  # 「進行中のを全部」 is still the ones in progress
         return "doing"
-    return "open"
+    if _OPEN_RE.search(text):
+        return "open"
+    return default
+
+
+def _said_state(text):
+    return bool(_DONE_RE.search(text) or _DOING_RE.search(text) or _OPEN_RE.search(text))
 
 
 def _line(t):
@@ -45,54 +57,51 @@ def _line(t):
     return f"・#{t['id']} {t['title']}（{' / '.join(extra)}）"
 
 
+def _listed(tasks, total, head):
+    more = f"\nほかに {total - len(tasks)} 件あるよ。" if total > len(tasks) else ""
+    return head + "\n".join(_line(t) for t in tasks) + more
+
+
 def listing(state):
     """The MCP-registered tasks in `state` ('doing', 'open' or 'done') as a reply."""
     try:
-        tasks = db.list_mcp_tasks(include_done=state == "done", limit=100)
-    except Exception as e:  # a real failure is said as one, never as "I cannot see it" (#400)
-        return f"MCP で登録されたタスクを読み出せなかったよ（{type(e).__name__}: {e}）。"
-    open_ = [t for t in tasks if t["status"] != "done"]
-    if state == "done":
-        picked, what = [t for t in tasks if t["status"] == "done"], "完了した"
-    elif state == "doing":
-        picked, what = [t for t in open_ if t["status"] == "doing"], "進行中の"
-    else:
-        picked, what = open_, "未完了の"
-    if not picked:
-        if state == "doing" and open_:
+        picked = db.list_mcp_tasks(statuses=_STATUSES[state], limit=LIMIT)
+        total = db.count_mcp_tasks(_STATUSES[state])
+        if not picked and state == "doing":
             # 「進行中」 often means "not finished yet": say so and show those instead of a bare zero.
-            lines = [_line(t) for t in open_[:LIMIT]]
-            more = f"\nほかに {len(open_) - LIMIT} 件あるよ。" if len(open_) > LIMIT else ""
-            return (f"MCP で登録されたタスクで、進行中（着手済み）のものはないよ。"
-                    f"未完了のものは {len(open_)} 件:\n" + "\n".join(lines) + more)
-        return f"MCP で登録された{what}タスクはないよ。"
-    lines = [_line(t) for t in picked[:LIMIT]]
-    more = f"\nほかに {len(picked) - LIMIT} 件あるよ。" if len(picked) > LIMIT else ""
-    return f"MCP で登録された{what}タスクは {len(picked)} 件:\n" + "\n".join(lines) + more
+            open_ = db.list_mcp_tasks(statuses=_STATUSES["open"], limit=LIMIT)
+            if open_:
+                n = db.count_mcp_tasks(_STATUSES["open"])
+                return _listed(open_, n, f"{_SOURCE_HEAD}タスクで、進行中（着手済み）のものはないよ。未完了のものは {n} 件:\n")
+    except Exception as e:  # a real failure is said as one, never as "I cannot see it" (#400)
+        return f"{_SOURCE_HEAD}タスクを読み出せなかったよ（{type(e).__name__}: {e}）。"
+    if not picked:
+        return f"{_SOURCE_HEAD}{_WHAT[state]}タスクはないよ。"
+    return _listed(picked, total, f"{_SOURCE_HEAD}{_WHAT[state]}タスクは {total} 件:\n")
 
 
 def _project_listing(name, state):
-    tasks = db.list_tasks(include_done=state == "done", project=name, children=True)
-    if state == "done":
-        tasks = [t for t in tasks if t["status"] == "done"]
-    elif state == "doing":
-        tasks = [t for t in tasks if t["status"] == "doing"] or tasks
+    tasks = [t for t in db.list_tasks(include_done=state == "done", project=name, children=True)
+             if t["status"] in _STATUSES[state]]
     if not tasks:
-        return f"「{name}」プロジェクトに該当するタスクはないよ。"
+        return f"「{name}」プロジェクトの{_WHAT[state]}タスクはないよ。"
     lines = [f"・#{t['id']} {t['title']}（{_LABELS.get(t['status'], t['status'])}）" for t in tasks[:LIMIT]]
-    return f"「{name}」プロジェクトのタスクは {len(tasks)} 件:\n" + "\n".join(lines)
+    more = f"\nほかに {len(tasks) - LIMIT} 件あるよ。" if len(tasks) > LIMIT else ""
+    return f"「{name}」プロジェクトの{_WHAT[state]}タスクは {len(tasks)} 件:\n" + "\n".join(lines) + more
 
 
 def _mcp_projects():
     return [p["name"] for p in db.list_projects() if _MCP_RE.search(p["name"] or "")]
 
 
-def _last_user_asked_mcp(history):
-    users = [m for m in history if m["role"] == "user"]
-    return bool(users) and bool(_MCP_RE.search(users[-1]["content"] or ""))
+def _names_project(text, name):
+    """The project is named by more than the letters MCP it shares with the source (「MCP連携」 vs 「MCP」)."""
+    rest = _MCP_RE.sub("", name).strip()
+    return bool(rest) and name in text
 
 
 def _answer_pending(text):
+    """The answer to 「MCP で登録された方？ それとも〇〇プロジェクト？」, or None: anything else ends the question."""
     raw = db.get_setting(PENDING) or ""
     if not raw:
         return None
@@ -101,13 +110,32 @@ def _answer_pending(text):
         asked = json.loads(raw)
     except ValueError:
         return None
-    state = _state(text) if (_DONE_RE.search(text) or _DOING_RE.search(text) or _ALL_RE.search(text)) else asked["state"]
-    named = [p for p in asked["projects"] if p in text]
-    if named or (_PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1):
-        return _project_listing((named or asked["projects"])[0], state)
-    if _PICK_MCP_RE.search(text):
+    if _WRITE_RE.search(text) or len(text) > 30:
+        return None
+    state = _state(text) if _said_state(text) else asked["state"]
+    if _SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
         return listing(state)
+    named = [p for p in asked["projects"] if _names_project(text, p)]
+    if named:
+        return _project_listing(named[0], state)
+    if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
+        return _project_listing(asked["projects"][0], state)
     return None  # talk moved on
+
+
+def _last_target(history):
+    """What the last reply was a listing of: 'mcp', an MCP-named project, or None."""
+    for m in reversed(history[-4:]):
+        if m["role"] != "assistant":
+            continue
+        content = m["content"] or ""
+        if content.startswith(_SOURCE_HEAD):
+            return "mcp"
+        found = re.match(r"「(.+?)」プロジェクトの", content)
+        if found and _MCP_RE.search(found.group(1)):
+            return found.group(1)
+        return None
+    return None
 
 
 def answer(text, history):
@@ -122,9 +150,9 @@ def answer(text, history):
         if not _ASK_RE.search(text):
             return None
         state = _state(text)
-        explicit = re.search(r"登録|経由|Es\s*の|エスの|から入", text)
+        explicit = _SOURCE_RE.search(text)
         projects = _mcp_projects()
-        if not explicit and any(p in text for p in projects):
+        if not explicit and any(_names_project(text, p) for p in projects):
             return None  # 「MCP連携プロジェクトのタスクは？」: a project question, answered as before
         if projects and not explicit:
             db.set_setting(PENDING, json.dumps({"state": state, "projects": projects}, ensure_ascii=False))
@@ -132,7 +160,11 @@ def answer(text, history):
             return (f"Es の MCP で登録されたタスクのこと？ それとも「{names}」プロジェクトのタスク？"
                     "どちらか教えてくれたら、その条件で一覧にするよ。")
         return listing(state)
-    # 「じゃあ完了したのは？」 right after an MCP question keeps the MCP condition.
-    if len(text) <= 30 and _CONTINUE_RE.search(text) and _ASK_RE.search(text) and _last_user_asked_mcp(history):
-        return listing(_state(text))
+    # 「じゃあ完了したのは？」 right after a listing keeps what it was about.
+    if len(text) <= 30 and _CONTINUE_RE.search(text) and _ASK_RE.search(text):
+        target = _last_target(history)
+        if target == "mcp":
+            return listing(_state(text))
+        if target:
+            return _project_listing(target, _state(text))
     return None

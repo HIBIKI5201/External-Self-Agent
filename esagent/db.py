@@ -928,10 +928,14 @@ def done_on(day):
         return [dict(r) for r in con.execute(sql, (day,))]
 
 
-def list_mcp_tasks(include_done=False, limit=30):
-    """Tasks registered through MCP (source='mcp'), newest active first."""
-    where = ["t.source = 'mcp'"]
-    if not include_done:
+def list_mcp_tasks(include_done=False, limit=30, statuses=None):
+    """Tasks registered through MCP (source='mcp'), newest active first.
+    statuses: only these states, filtered before the limit (#400)."""
+    where, args = ["t.source = 'mcp'"], []
+    if statuses:
+        where.append(f"t.status IN ({','.join('?' * len(statuses))})")
+        args += list(statuses)
+    elif not include_done:
         where.append("t.status != 'done'")
     with connect() as con:
         sql = (
@@ -939,7 +943,14 @@ def list_mcp_tasks(include_done=False, limit=30):
             + " WHERE " + " AND ".join(where)
             + " ORDER BY CASE WHEN t.status = 'done' THEN 1 ELSE 0 END, t.updated_at DESC, t.id DESC LIMIT ?"
         )
-        return [dict(r) for r in con.execute(sql, (max(1, min(100, int(limit or 30))),))]
+        return [dict(r) for r in con.execute(sql, (*args, max(1, min(100, int(limit or 30)))))]
+
+
+def count_mcp_tasks(statuses):
+    """How many MCP-registered tasks are in these states (the list above is cut at its limit)."""
+    with connect() as con:
+        return con.execute(f"SELECT COUNT(*) FROM tasks WHERE source = 'mcp' AND status IN ({','.join('?' * len(statuses))})",
+                           list(statuses)).fetchone()[0]
 
 
 def add_task(title, project=None, due=None, notes="", status="todo", read_only=False, source=None, source_ai=None):
@@ -1173,7 +1184,7 @@ def clear_messages():
         con.execute(f"INSERT INTO settings(key, value) VALUES('messages_last_id', {NEW_MESSAGE_ID} - 1) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         con.execute("DELETE FROM messages")
-        con.execute("DELETE FROM settings WHERE key = 'conversation_game'")
+        con.execute("DELETE FROM settings WHERE key IN ('conversation_game', 'pending_mcp_tasks')")
 
 
 # ---- memories ---------------------------------------------------------------
