@@ -103,6 +103,16 @@ def _names_project(text, name):
     return bool(rest) and name in text
 
 
+_STATE_WORDS_RE = re.compile(r"進行中|着手中|着手済み|未完了|完了した|完了|終わった|残り|全部|すべて|のもの|もの|タスク|やること")
+_PICK_TAIL_RE = re.compile(r"^[\s、,]*(?:Es|エス)?\s*(?:の|に)?\s*(?:MCP|ＭＣＰ)?\s*(?:に|で|から)?(?:された|されてる|した|元)?(?:の)?(?:方|ほう)?(?:で|です|だよ|かな)?"
+                           r"(?:お願い(?:します|いたします)?|いいです|いいよ|頼む)?[。！!\s]*$", re.I)
+
+
+def _only_pick(rest):
+    """What is left after the picked name is only 「の方」「でお願いします」 and state words."""
+    return bool(_PICK_TAIL_RE.match(_STATE_WORDS_RE.sub("", rest)))
+
+
 def _answer_pending(text):
     """The answer to 「MCP で登録された方？ それとも〇〇プロジェクト？」, or None: anything else ends the question."""
     raw = db.get_setting(PENDING) or ""
@@ -121,8 +131,10 @@ def _answer_pending(text):
     # A named project first (「MCP登録テストの方」 says 登録 too), the longest name that fits.
     named = sorted((p for p in asked["projects"] if _names_project(text, p)), key=len, reverse=True)
     if named:
-        return _project_listing(named[0], state)
-    if _ANSWER_SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
+        # Only a pick: 「MCP連携の方」「MCP連携の完了したの」, not 「MCP連携の説明をして」.
+        return _project_listing(named[0], state) if _only_pick(text.replace(named[0], "", 1)) else None
+    found = _ANSWER_SOURCE_RE.search(text)
+    if (found and _only_pick(text[:found.start()] + text[found.end():])) or _PICK_SOURCE_RE.search(text):
         return listing(state)
     if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
         return _project_listing(asked["projects"][0], state)
