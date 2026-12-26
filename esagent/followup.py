@@ -40,6 +40,8 @@ def material(task):
     """What the first answer did not read, from the saved values only."""
     lines = [f"タスク: 「{task['title']}」", f"プロジェクト: {task['project'] or '未分類'}",
              f"締切: {task['due'] or 'なし'}", f"メモ: {task['notes'].strip()[-600:] or '(なし)'}"]
+    if (task.get("last_log") or "").strip():
+        lines.append(f"最新の経過メモ（{task['last_log_at'][:10]}）: {task['last_log'].strip()[-200:]}")
     about = projects.context_lines([task["project"]]) if task.get("project") else ""
     if about:
         lines.append(f"プロジェクトの説明: {about[2:]}")

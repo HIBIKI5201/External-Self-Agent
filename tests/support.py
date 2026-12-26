@@ -49,7 +49,8 @@ def ollama_ready(cfg=None):
 
 def gemini_ready(cfg=None):
     cfg = cfg or db.load_config()
-    return gemini.executable(cfg) is not None and gemini.online()
+    # Tests never send the conversation to Google (BLOCKED above), so model tests are skipped, not failed.
+    return not gemini.BLOCKED and gemini.executable(cfg) is not None and gemini.online()
 
 
 def voicevox_ready(cfg=None):
@@ -59,6 +60,12 @@ def voicevox_ready(cfg=None):
             return True
     except Exception:
         return False
+
+
+def task_log(task_id):
+    """The task's progress log (where notes_append writes), one entry per line."""
+    import db
+    return "\n".join(l["body"] for l in db.list_task_logs(task_id))
 
 
 class Sandbox:

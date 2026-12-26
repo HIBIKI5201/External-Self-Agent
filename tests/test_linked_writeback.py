@@ -11,7 +11,7 @@ import db
 import gsync
 import linked_todos
 import mcp_server
-from support import FakeTasks, Sandbox
+from support import FakeTasks, Sandbox, task_log
 
 # CRLF, a BOM, comments and a parts list whose inline `done` must not be touched.
 TOML = ("﻿# 判断の一覧\r\n"
@@ -198,7 +198,7 @@ def test_hub_release_records_the_reason_when_it_cannot_write():
         out = agent_hub.release(s["session"], "決めた", notify=False)
         assert out["read_only"] and "書き戻せなかった" in out["read_only_reason"], out
         after = _task("設計を決める")
-        assert after["status"] == "todo" and "決めた" in after["notes"]
+        assert after["status"] == "todo" and "決めた" in task_log(after["id"])
 
 
 def test_a_check_in_google_is_still_put_back_and_not_written():

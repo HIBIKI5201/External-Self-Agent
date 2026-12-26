@@ -17,7 +17,7 @@ import db
 import local_api
 import mcp_server
 import project_setup
-from support import ROOT, Sandbox
+from support import ROOT, Sandbox, task_log
 
 
 def _projects(folder=None):
@@ -134,7 +134,7 @@ def test_release_updates_task_frees_lock_and_notifies_es():
         with patch.object(local_api, "post", side_effect=lambda path, payload: sent.append((path, payload)) or True):
             r = agent_hub.release(s["session"], "同期修正完了・テスト通過")
         assert r["ok"] and r["task"]["status"] == "done" and r["notified"]
-        assert "同期修正完了・テスト通過" in db.get_task(task["id"])["notes"]
+        assert "同期修正完了・テスト通過" in task_log(task["id"])
         assert [p for p, _ in sent] == ["/api/poke", "/api/es/notify"]
         assert "同期修正完了" in sent[1][1]["message"]
         assert agent_hub.claim("codex", "SymphonyKillChord", task_id=task["id"], paths=["Assets/"], cwd="C:/wt/b")["ok"]
@@ -160,13 +160,13 @@ def test_release_can_be_retried_after_the_task_write_fails():
                 except db.sqlite3.OperationalError:
                     pass
             assert not post.called, "nothing is announced for a release that did not happen"
-            assert "要約" not in (db.get_task(task["id"])["notes"] or ""), "rolled back with the session"
+            assert "要約" not in (task_log(task["id"]) or ""), "rolled back with the session"
             other = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/X"], cwd="C:/wt/b")
             assert not other["ok"], "the lock is still held after the failed release"
             r = agent_hub.release(s["session"], "要約")
-        assert r["task"]["status"] == "done" and db.get_task(task["id"])["notes"].count("要約") == 1
+        assert r["task"]["status"] == "done" and task_log(task["id"]).count("要約") == 1
         assert agent_hub.release(s["session"], "要約")["already"]
-        assert db.get_task(task["id"])["notes"].count("要約") == 1
+        assert task_log(task["id"]).count("要約") == 1
 
 
 def test_release_under_a_real_database_lock_records_once_after_the_lock_goes():
@@ -189,12 +189,12 @@ def test_release_under_a_real_database_lock_records_once_after_the_lock_goes():
         finally:
             holder.rollback()
             holder.close()
-        assert "ロック後の要約" not in (db.get_task(task["id"])["notes"] or "")
+        assert "ロック後の要約" not in (task_log(task["id"]) or "")
         assert [a["session_id"] for a in agent_hub.snapshot()["agents"]] == [s["session"]], "still held"
         with patch.object(local_api, "post", return_value=True):
             assert agent_hub.release(s["session"], "ロック後の要約")["task"]["status"] == "done"
             assert agent_hub.release(s["session"], "ロック後の要約")["already"]
-        assert db.get_task(task["id"])["notes"].count("ロック後の要約") == 1
+        assert task_log(task["id"]).count("ロック後の要約") == 1
 
 
 def test_a_claim_during_a_failing_release_waits_and_then_still_sees_the_lock():
@@ -237,7 +237,7 @@ def test_a_claim_during_a_failing_release_waits_and_then_still_sees_the_lock():
                 fail_now.set()
                 worker.join(5)
         assert len(errors) == 1, "the failed record surfaces to the caller"
-        assert "途中で失敗する要約" not in (db.get_task(task["id"])["notes"] or ""), "nothing half-written"
+        assert "途中で失敗する要約" not in (task_log(task["id"]) or ""), "nothing half-written"
         again = agent_hub.claim("codex", "SymphonyKillChord", paths=["Assets/Scripts/"], cwd="C:/wt/b")
         assert not again["ok"] and again["conflict"]["agent"] == "claude", again
         assert [a["session_id"] for a in agent_hub.snapshot()["agents"]] == [s["session"]], "still held"

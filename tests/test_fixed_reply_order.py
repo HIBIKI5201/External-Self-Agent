@@ -8,6 +8,7 @@ import json
 from unittest.mock import patch
 
 import brain
+import calendar_view
 import db
 import llm
 from support import Sandbox
@@ -86,7 +87,10 @@ def reached(text):
     """The name of the fixed reply that answers `text` in a fresh conversation."""
     with Sandbox(copy_real=False) as sb:
         db.add_task("資料の修正", due="2099-10-10")
-        with patch.object(llm, "chat", side_effect=lambda cfg, m, schema=None, **k: ROUTE if schema else "うんうん。"):
+        # Which entry answers must not depend on whether this PC has Google connected: a connected
+        # calendar would make 「明日の予定は？」 read the calendar list from the real API.
+        with patch.object(llm, "chat", side_effect=lambda cfg, m, schema=None, **k: ROUTE if schema else "うんうん。"), \
+                patch.object(calendar_view, "ready", return_value=False):
             r = sb.chat(text)
     if r["intent"] == "status":
         return "status"

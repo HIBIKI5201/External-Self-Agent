@@ -12,7 +12,7 @@ import gsync
 import linked_todos
 import mcp_server
 import recurring
-from support import FakeTasks, Sandbox
+from support import FakeTasks, Sandbox, task_log
 
 TOML = '[[items]]\nname = "設計を決める"\ndone = {done}\n'
 
@@ -75,7 +75,7 @@ def test_chat_skills_mcp_and_handoff_do_not_complete_it():
         hid = db.create_handoff(t["id"], sb.dir)
         assert db.complete_handoff(hid, "調べた")["status"] == "done"  # the hand-off ends; the task stays open
         after = db.get_task(t["id"])
-        assert after["status"] != "done" and "調べた" in after["notes"], after
+        assert after["status"] != "done" and "調べた" in task_log(after["id"]), after
 
 
 def test_recurring_reset_skips_it():

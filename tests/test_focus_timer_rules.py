@@ -70,7 +70,7 @@ def test_a_finished_session_notes_the_task_and_starts_it():
         companion.focus_done(todo["id"], 25)
         companion.focus_done(doing["id"], 25)
         t = db.get_task(todo["id"])
-        assert t["status"] == "doing" and t["notes"].endswith("集中 25分（Es と）"), t
+        assert t["status"] == "doing" and t["last_log"] == "集中 25分（Es と）", t
         assert db.get_task(doing["id"])["status"] == "doing"
         s = companion.stats()
         assert s["sessions"] == 2 and s["minutes"] == 50 and s["today"] == 2, s

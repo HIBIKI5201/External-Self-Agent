@@ -261,7 +261,7 @@ def run_action(action, args, cfg):
             reply = _not_found(ref, cands)
         else:
             db.update_task(task["id"], notes_append=memo)
-            reply = f"#{task['id']} {task['title']} のメモに追記しました。"
+            reply = f"#{task['id']} {task['title']} の経過メモに追記しました。"
     elif name == "/remember":
         if not args:
             reply = "使い方: /remember 覚えておいてほしいこと"

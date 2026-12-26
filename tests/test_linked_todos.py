@@ -4,7 +4,7 @@ import os
 import db
 import gsync
 import linked_todos
-from support import Sandbox
+from support import Sandbox, task_log
 
 TOML = '''[category]
 title = "装備"
@@ -116,9 +116,10 @@ def test_user_changes_are_kept_until_the_file_changes_that_item():
 
         _write(path, bp="true")
         r = linked_todos.run_once(sb.cfg)["WarframeDocument 装備"]
-        assert r == {"state": "ok", "added": 0, "done": 0, "reopened": 0, "updated": 0}, r
+        # The user's line went to the progress log, not the memo, so the file may still refresh the memo.
+        assert r == {"state": "ok", "added": 0, "done": 0, "reopened": 0, "updated": 1}, r
         assert db.get_task(narin["id"])["status"] == "doing"
-        assert "ボイド亀裂で集める" in db.get_task(afentis["id"])["notes"]  # the user's note survives
+        assert "ボイド亀裂で集める" in task_log(afentis["id"])  # the user's note survives
 
 
 def test_an_existing_task_of_the_same_name_is_linked_not_duplicated():

@@ -65,7 +65,14 @@ def _fill(text, keys):
 
 
 def snapshot():
-    return {t["id"]: {k: t.get(k) or "" for k in FIELDS} for t in db.list_tasks(include_done=True)}
+    """"notes" is the memo and the progress log together: an appended memo goes to the log (task_logs)."""
+    out = {}
+    for t in db.list_tasks(include_done=True):
+        row = {k: t.get(k) or "" for k in FIELDS}
+        log = [l["body"] for l in db.list_task_logs(t["id"])]
+        row["notes"] = "\n".join([row["notes"]] * bool(row["notes"]) + log)
+        out[t["id"]] = row
+    return out
 
 
 def _as_heard(text):

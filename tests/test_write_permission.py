@@ -8,7 +8,7 @@ import db
 import llm
 import write_guard
 from markers import needs_llm
-from support import Sandbox
+from support import Sandbox, task_log
 
 
 def route(actions, intent='update'):
@@ -204,5 +204,5 @@ def test_task_names_are_not_action_hints_and_memos_are_clean():
         with patch.object(llm, 'chat', return_value=route([same, dict(same)])):
             sb.chat('資料の修正を明日の締切にして、メモに図を一枚追加と書いて')
         t = db.get_task(a['id'])
-        assert t['due'] == tomorrow and t['notes'].count('図を一枚追加') == 1, t
-        assert 'メモに図' not in t['notes'] and t['notes'].startswith(a['notes']), t
+        assert t['due'] == tomorrow and task_log(a['id']).count('図を一枚追加') == 1, t
+        assert 'メモに図' not in task_log(a['id']) and t['notes'] == a['notes'], t

@@ -124,6 +124,9 @@ def render_packet(handoff_id, task, convo, provider="claude", full_path=None):
         lines.append(f"- フォルダ: {task['folder']}")
     if (task.get("notes") or "").strip():
         lines += ["", "## メモ", task["notes"].strip()]
+    logs = db.list_task_logs(task["id"], limit=10) if task.get("id") else []
+    if logs:
+        lines += ["", "## 経過メモ（古い順）"] + [f"- {l['created_at'][:16].replace('T', ' ')} {l['body']}" for l in logs]
     mems = _recent_memories()
     if mems:
         lines += ["", "## Es が覚えているコンテキスト"] + [f"- {m}" for m in mems]

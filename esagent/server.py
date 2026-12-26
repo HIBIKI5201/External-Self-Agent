@@ -399,6 +399,7 @@ GET = _table({
     "/api/admin/config": Route(lambda q: {"fields": admin.config(CFG), "file": db.CONFIG_PATH}),
     "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
     "/api/agents": Route(_agents),
+    r"/api/tasks/(\d+)/logs": Route(lambda q, tid: _task_logs(int(tid))),
     "/api/mcp/tasks": Route(lambda q: {"tasks": db.list_mcp_tasks(include_done=_arg(q, "include_done", "") in ("1", "true", "yes"), limit=50)}),
     "/api/input/stats": Route(lambda q: __import__("input_tracker").stats(days=int(_arg(q, "days", "30") or 30))),
     "/api/resources": Route(lambda q: {"resources": agent_hub.list_resources(project=(q.get("project") or None))}),
@@ -478,6 +479,32 @@ def _update_task(body, task_id):
     if not t:
         raise NotFound("task not found")
     return t
+
+
+def _task_logs(task_id):
+    if not db.get_task(task_id):
+        raise NotFound("task not found")
+    return {"logs": db.list_task_logs(task_id)}
+
+
+def _add_task_log(body, task_id):
+    entry = db.add_task_log(int(task_id), str(body.get("body") or ""))
+    if not entry:
+        raise NotFound("task not found")
+    return entry
+
+
+def _edit_task_log(body, log_id):
+    entry = db.update_task_log(int(log_id), str(body.get("body") or ""))
+    if not entry:
+        raise NotFound("log not found")
+    return entry
+
+
+def _delete_task_log(body, log_id):
+    if not db.delete_task_log(int(log_id)):
+        raise NotFound("log not found")
+    return {"ok": True}
 
 
 def _delegate(body, task_id):
@@ -750,6 +777,10 @@ POST = _table({
     "/api/tasks": Route(_add_task, syncs=True),
     r"/api/tasks/(\d+)": Route(_update_task, syncs=True),
     r"/api/tasks/(\d+)/delegate": Route(_delegate, syncs=True),
+    # the dated progress log, apart from the memo; local only, so nothing to sync
+    r"/api/tasks/(\d+)/logs": Route(_add_task_log),
+    r"/api/task-logs/(\d+)": Route(_edit_task_log),
+    r"/api/task-logs/(\d+)/delete": Route(_delete_task_log),
     r"/api/handoffs/(\d+)/open": Route(_open_handoff),
     r"/api/handoffs/(\d+)/dismiss": Route(_dismiss_handoff),
     # reading aloud on/off and volume (#44)
