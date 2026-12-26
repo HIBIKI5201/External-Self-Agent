@@ -21,8 +21,10 @@ _DONE_RE = re.compile(r"(?<!未)完了(?!に)|終わった|done", re.I)
 _OPEN_RE = re.compile(r"未完了|残り|残って|終わってない")
 # Where the task came from, said outright (not just the letters MCP, which a project name may share).
 _SOURCE_RE = re.compile(r"登録|経由|から入|Es\s*の\s*(?:MCP|ＭＣＰ)|エスの\s*(?:MCP|ＭＣＰ)", re.I)
-_PICK_SOURCE_RE = re.compile(r"^(?:前者|最初|1つ目|一つ目|1番|MCP|ＭＣＰ)(?:の方|のほう|で)?[。！!]?$", re.I)
-_PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)(?:の方|のほう|で)?[。！!]?$|プロジェクトの(?:方|ほう)")
+_POLITE = r"(?:の方|のほう)?(?:で)?(?:お願い(?:します|いたします)?|いいです|いいよ|頼む)?[。！!]?$"
+_PICK_SOURCE_RE = re.compile(r"^(?:前者|最初|1つ目|一つ目|1番|MCP|ＭＣＰ)" + _POLITE, re.I)
+_PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)" + _POLITE + r"|プロジェクトの(?:方|ほう)")
+_NOT_TASKS_RE = re.compile(r"分|秒|時間|タイマー|ポモドーロ|休憩")  # 「残り何分？」 is the timer's
 _CONTINUE_RE = re.compile(r"^(?:じゃあ|では|なら|で)?[、,\s]*(?:それの|その中の|そのうち)?(?:進行中|着手中|完了|終わった|未完了|全部|残り)")
 PENDING = "pending_mcp_tasks"  # the question asked back, as JSON (SCRATCH: conversation_jobs; cleared by /clear)
 LIMIT = 20
@@ -65,13 +67,11 @@ def _listed(tasks, total, head):
 def listing(state):
     """The MCP-registered tasks in `state` ('doing', 'open' or 'done') as a reply."""
     try:
-        picked = db.list_mcp_tasks(statuses=_STATUSES[state], limit=LIMIT)
-        total = db.count_mcp_tasks(_STATUSES[state])
+        picked, total = db.mcp_tasks_page(_STATUSES[state], LIMIT)
         if not picked and state == "doing":
             # 「進行中」 often means "not finished yet": say so and show those instead of a bare zero.
-            open_ = db.list_mcp_tasks(statuses=_STATUSES["open"], limit=LIMIT)
+            open_, n = db.mcp_tasks_page(_STATUSES["open"], LIMIT)
             if open_:
-                n = db.count_mcp_tasks(_STATUSES["open"])
                 return _listed(open_, n, f"{_SOURCE_HEAD}タスクで、進行中（着手済み）のものはないよ。未完了のものは {n} 件:\n")
     except Exception as e:  # a real failure is said as one, never as "I cannot see it" (#400)
         return f"{_SOURCE_HEAD}タスクを読み出せなかったよ（{type(e).__name__}: {e}）。"
@@ -113,27 +113,28 @@ def _answer_pending(text):
     if _WRITE_RE.search(text) or len(text) > 30:
         return None
     state = _state(text) if _said_state(text) else asked["state"]
-    if _SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
-        return listing(state)
-    named = [p for p in asked["projects"] if _names_project(text, p)]
+    # A named project first (「MCP登録テストの方」 says 登録 too), the longest name that fits.
+    named = sorted((p for p in asked["projects"] if _names_project(text, p)), key=len, reverse=True)
     if named:
         return _project_listing(named[0], state)
+    if _SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
+        return listing(state)
     if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
         return _project_listing(asked["projects"][0], state)
     return None  # talk moved on
 
 
 def _last_target(history):
-    """What the last reply was a listing of: 'mcp', an MCP-named project, or None."""
+    """What the last reply was a listing of: ("source", None), ("project", name), or None."""
     for m in reversed(history[-4:]):
         if m["role"] != "assistant":
             continue
         content = m["content"] or ""
         if content.startswith(_SOURCE_HEAD):
-            return "mcp"
+            return ("source", None)
         found = re.match(r"「(.+?)」プロジェクトの", content)
         if found and _MCP_RE.search(found.group(1)):
-            return found.group(1)
+            return ("project", found.group(1))
         return None
     return None
 
@@ -151,7 +152,10 @@ def answer(text, history):
             return None
         state = _state(text)
         explicit = _SOURCE_RE.search(text)
-        projects = _mcp_projects()
+        try:
+            projects = _mcp_projects()
+        except Exception as e:  # said as a failure, like listing()
+            return f"{_SOURCE_HEAD}タスクを読み出せなかったよ（{type(e).__name__}: {e}）。"
         if not explicit and any(_names_project(text, p) for p in projects):
             return None  # 「MCP連携プロジェクトのタスクは？」: a project question, answered as before
         if projects and not explicit:
@@ -161,10 +165,10 @@ def answer(text, history):
                     "どちらか教えてくれたら、その条件で一覧にするよ。")
         return listing(state)
     # 「じゃあ完了したのは？」 right after a listing keeps what it was about.
-    if len(text) <= 30 and _CONTINUE_RE.search(text) and _ASK_RE.search(text):
+    if len(text) <= 30 and _CONTINUE_RE.search(text) and _ASK_RE.search(text) and not _NOT_TASKS_RE.search(text):
         target = _last_target(history)
-        if target == "mcp":
+        if target and target[0] == "source":
             return listing(_state(text))
         if target:
-            return _project_listing(target, _state(text))
+            return _project_listing(target[1], _state(text))
     return None

@@ -946,6 +946,23 @@ def list_mcp_tasks(include_done=False, limit=30, statuses=None):
         return [dict(r) for r in con.execute(sql, (*args, max(1, min(100, int(limit or 30)))))]
 
 
+def mcp_tasks_page(statuses, limit):
+    """(the first `limit` MCP-registered tasks in these states, how many there are), read in one
+    snapshot so the count never disagrees with the rows shown (#400)."""
+    marks = ",".join("?" * len(statuses))
+    with connect() as con:
+        con.execute("BEGIN")
+        try:
+            rows = [dict(r) for r in con.execute(
+                TASK_SELECT + f" WHERE t.source = 'mcp' AND t.status IN ({marks})"
+                " ORDER BY t.updated_at DESC, t.id DESC LIMIT ?", (*statuses, max(1, int(limit))))]
+            total = con.execute(f"SELECT COUNT(*) FROM tasks WHERE source = 'mcp' AND status IN ({marks})",
+                                list(statuses)).fetchone()[0]
+        finally:
+            con.execute("COMMIT")
+    return rows, total
+
+
 def count_mcp_tasks(statuses):
     """How many MCP-registered tasks are in these states (the list above is cut at its limit)."""
     with connect() as con:

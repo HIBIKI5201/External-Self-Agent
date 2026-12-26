@@ -111,11 +111,55 @@ def test_state_is_filtered_before_the_limit():
         assert "106 件" in r["reply"] and "ほかに 86 件" in r["reply"], r["reply"]
 
 
+def test_answers_name_the_right_project_and_polite_picks_count():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        db.create_project("MCP連携")
+        db.create_project("MCP連携テスト")
+        db.create_project("MCP登録テスト")
+        db.add_task("短い方のタスク", project="MCP連携")
+        db.add_task("長い方のタスク", project="MCP連携テスト")
+        db.add_task("登録テストのタスク", project="MCP登録テスト")
+        _mixed()
+        sb.chat("MCP のタスクは？")
+        r = sb.chat("MCP連携テストの方")
+        assert "長い方のタスク" in r["reply"] and "短い方のタスク" not in r["reply"], r["reply"]
+        sb.chat("MCP のタスクは？")
+        r = sb.chat("MCP登録テストの方")  # 登録 in a project name is not the source
+        assert "登録テストのタスク" in r["reply"] and "MCP で入った" not in r["reply"], r["reply"]
+        sb.chat("MCP のタスクは？")
+        r = sb.chat("前者でお願いします")
+        assert "MCP で入った実装作業" in r["reply"], r["reply"]
+
+
+def test_a_timer_question_after_a_listing_is_not_a_task_question():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        _mixed()
+        sb.chat("MCP に登録されたタスクは？")
+        hist = db.recent_messages(10, roles=("user", "assistant"))
+        assert mcp_tasks_chat.answer("残り何分？", hist) is None
+        assert mcp_tasks_chat.answer("残り時間は？", hist) is None
+        assert mcp_tasks_chat.answer("じゃあ完了したのは？", hist)
+
+
+def test_a_project_called_lowercase_mcp_keeps_its_listing():
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model):
+        hist = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "「mcp」プロジェクトの未完了のタスクは 1 件:"}]
+        db.create_project("mcp")
+        db.add_task("小文字のプロジェクトの完了", project="mcp", status="done")
+        _mixed()
+        r = mcp_tasks_chat.answer("じゃあ完了したのは？", hist)
+        assert "小文字のプロジェクトの完了" in r and "MCP で入った" not in r, r
+
+
 def test_a_read_failure_is_said_as_one():
     with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model), \
-            patch.object(db, "list_mcp_tasks", side_effect=RuntimeError("disk I/O error")):
+            patch.object(db, "mcp_tasks_page", side_effect=RuntimeError("disk I/O error")):
         r = sb.chat("MCP に登録されたタスクは？")
         assert "読み出せなかった" in r["reply"] and "disk I/O error" in r["reply"], r["reply"]
+    with Sandbox(copy_real=False) as sb, patch.object(llm, "chat", _no_model), \
+            patch.object(db, "list_projects", side_effect=RuntimeError("database is locked")):
+        r = sb.chat("MCP のタスクは？")
+        assert "読み出せなかった" in r["reply"] and "database is locked" in r["reply"], r["reply"]
 
 
 def test_requests_about_mcp_are_not_this_question():
