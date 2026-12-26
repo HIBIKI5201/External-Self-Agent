@@ -41,7 +41,7 @@ DURABLE_SETTINGS = {"pomo", "voice", "speech", "pet_enabled", "pet_chat", "conve
 DURABLE_SETTING_PREFIXES = ("snooze:", "task_context_corrections:", "day_prompt:")
 SCRATCH_SETTINGS = {"pending_focus", "pending_feature", "active_offer", "last_advice", "task_context_draft",
                     "messages_last_id", "bgm_sync", "calendar_list", "calendar_sync", "calendar_changes", "calendar_changes_day", "google_state", "google_last_sync",
-                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at", "long_plan_offer_at",
+                    "google_last_error", "google_cal_last_sync", "google_cal_error", "memory_offer_at", "long_plan_offer_at", "pending_mcp_tasks",
                     "gmail_last_sync", "gmail_last_error", "contacts_last_sync"}
 SCRATCH_SETTING_PREFIXES = ("linked:", "google_", "handoff_provider:")
 _WRITE = re.compile(r"^(INSERT(?: OR \w+)? INTO|REPLACE INTO|UPDATE(?: OR \w+)?|DELETE FROM)\s+[\"`\[]?(\w+)", re.I)

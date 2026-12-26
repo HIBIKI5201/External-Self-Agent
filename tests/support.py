@@ -5,6 +5,7 @@
 - Google APIs can be replaced with in-memory fakes; any real Google HTTP call raises.
 - Every request sent to Ollama is recorded so tests can check what the model actually saw.
 """
+import atexit
 import itertools
 import json
 import os
@@ -26,6 +27,14 @@ import gemini  # noqa: E402
 gemini.BLOCKED = True
 
 REAL_DB = db.DB_PATH
+
+# A test outside Sandbox (e.g. tests of llm.py / gemini.py with a fake process) still writes through
+# db.connect(): usage records, statuses. Point the whole run at a throwaway DB so nothing reaches
+# data/esagent.db, the one the running app and its usage counts read (#395). Sandbox copies REAL_DB.
+_RUN_DIR = tempfile.mkdtemp(prefix="esagent-run-")
+db.DB_PATH = os.path.join(_RUN_DIR, "esagent.db")
+atexit.register(shutil.rmtree, _RUN_DIR, True)
+db.init()
 
 
 class SkipModule(Exception):
