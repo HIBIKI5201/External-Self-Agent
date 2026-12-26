@@ -21,6 +21,9 @@
     },
     {
       "pathPattern": "(^|/)tests/test_offline_(repeat|rules)\\.py$"
+    },
+    {
+      "pathPattern": "(^|/)tests/test_task_logs\\.py$"
     }
   ],
   "source": "manual",

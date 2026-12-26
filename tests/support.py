@@ -62,6 +62,12 @@ def voicevox_ready(cfg=None):
         return False
 
 
+def task_log(task_id):
+    """The task's progress log (where notes_append writes), one entry per line."""
+    import db
+    return "\n".join(l["body"] for l in db.list_task_logs(task_id))
+
+
 class Sandbox:
     """with Sandbox() as sb: sb.chat("..."), sb.skill("/tasks"), sb.llm_calls ..."""
 

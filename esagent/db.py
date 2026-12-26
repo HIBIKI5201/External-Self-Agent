@@ -183,8 +183,11 @@ BEGIN
 END;
 """
 
+# last_log / last_log_at: the newest dated entry of the task's progress log (task_logs, v11).
 TASK_SELECT = """
-SELECT t.*, p.name AS project, p.folder AS folder
+SELECT t.*, p.name AS project, p.folder AS folder,
+       (SELECT l.body FROM task_logs l WHERE l.task_id = t.id ORDER BY l.id DESC LIMIT 1) AS last_log,
+       (SELECT l.created_at FROM task_logs l WHERE l.task_id = t.id ORDER BY l.id DESC LIMIT 1) AS last_log_at
 FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
 """
 
@@ -451,7 +454,22 @@ def _v10_input_daily(con):
     )
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source, _v10_input_daily]
+def _v11_task_logs(con):
+    # A dated progress log per task, apart from its memo (notes): the memo holds what the task is,
+    # the log what was done or decided and when. Local only: Google ToDo has no place for it.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS task_logs("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "  # a deleted entry's id never names a new one
+        # No REFERENCES: an older version that deletes a task (gsync) without knowing this table
+        # must not fail on a foreign key; deleting a task deletes its log here (gsync._delete_local).
+        "task_id INTEGER NOT NULL, "
+        "body TEXT NOT NULL, "
+        "created_at TEXT NOT NULL)"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS task_logs_task ON task_logs(task_id, id)")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source, _v10_input_daily, _v11_task_logs]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 
@@ -801,7 +819,8 @@ class ReadOnlyTask(ValueError):
 
 def update_task(task_id, title=None, status=None, due=None, project=None, notes_append=None, notes=None,
                 source=None, con=None):
-    """None means "leave unchanged"; due="" clears the due date; notes replaces, notes_append appends.
+    """None means "leave unchanged"; due="" clears the due date; notes replaces the memo;
+    notes_append adds a dated entry to the task's progress log (task_logs), not to the memo.
     A read-only task's status cannot move to or from done unless source="linked" (raises ReadOnlyTask),
     or its source allows writing back and the file was changed first (#357; linked_todos.WritebackFailed).
     con: write inside the caller's open transaction (the agent hub's release, #355)."""
@@ -835,15 +854,59 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
             sets.append("project_id = ?"); args.append(p["id"])
     if notes is not None and notes.strip() != (task["notes"] or ""):
         sets.append("notes = ?"); args.append(notes.strip())
-    elif notes_append:
-        stamp = dt.datetime.now().strftime("%m/%d %H:%M")
-        joined = (task["notes"] + "\n" if task["notes"] else "") + f"[{stamp}] {notes_append.strip()}"
-        sets.append("notes = ?"); args.append(joined)
+    if notes_append and notes_append.strip():
+        _add_task_log(con, task_id, notes_append)
+    # The log alone moves neither rev nor updated_at: both are what Google ToDo sync compares,
+    # and a log entry must not make a stale local edit win over a newer one on Google.
     if sets:
         sets.append("rev = rev + 1")
         sets.append("updated_at = ?"); args.append(dt.datetime.now().isoformat(timespec="microseconds"))
         con.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*args, task_id))
     return _task(con, task_id)
+
+
+# ---- task progress log ------------------------------------------------------
+
+LOG_SELECT = "SELECT id, task_id, body, created_at FROM task_logs"
+
+
+def _add_task_log(con, task_id, body):
+    return con.execute("INSERT INTO task_logs(task_id, body, created_at) VALUES(?, ?, ?)",
+                       (task_id, body.strip(), now())).lastrowid
+
+
+def add_task_log(task_id, body):
+    """A dated entry (progress, a decision) on the task; touches neither the memo nor rev / updated_at.
+    Returns the entry this call added (read in the same transaction), or None if there is no such task."""
+    if not (body or "").strip():
+        raise ValueError("経過メモが空です。")
+    with connect() as con:
+        if not _task(con, task_id):
+            return None
+        log_id = _add_task_log(con, task_id, body)
+        return dict(con.execute(LOG_SELECT + " WHERE id = ?", (log_id,)).fetchone())
+
+
+def list_task_logs(task_id, limit=None):
+    """The task's log, oldest first (limit: only the newest that many)."""
+    with connect() as con:
+        sql = LOG_SELECT + " WHERE task_id = ? ORDER BY id DESC"
+        rows = [dict(r) for r in con.execute(sql + (" LIMIT ?" if limit else ""), (task_id, limit) if limit else (task_id,))]
+    return rows[::-1]
+
+
+def update_task_log(log_id, body):
+    if not (body or "").strip():
+        raise ValueError("経過メモが空です。")
+    with connect() as con:
+        if not con.execute("UPDATE task_logs SET body = ? WHERE id = ?", (body.strip(), log_id)).rowcount:
+            return None
+        return dict(con.execute(LOG_SELECT + " WHERE id = ?", (log_id,)).fetchone())
+
+
+def delete_task_log(log_id):
+    with connect() as con:
+        return con.execute("DELETE FROM task_logs WHERE id = ?", (log_id,)).rowcount > 0
 
 
 # ---- messages ---------------------------------------------------------------

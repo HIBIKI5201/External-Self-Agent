@@ -22,4 +22,5 @@ def test_update_task_writes_only_changed_fields():
         assert (same['rev'], same['updated_at']) == (t['rev'], t['updated_at'])
         changed = db.update_task(t['id'], due='2030-01-02')
         assert changed['rev'] == t['rev'] + 1 and changed['due'] == '2030-01-02'
-        assert db.update_task(t['id'], notes_append='追記')['rev'] == t['rev'] + 2
+        logged = db.update_task(t['id'], notes_append='追記')  # the progress log is not sent to Google: rev stays
+        assert logged['rev'] == t['rev'] + 1 and logged['notes'] == 'メモ' and logged['last_log'] == '追記'

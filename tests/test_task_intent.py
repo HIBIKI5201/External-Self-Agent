@@ -2,7 +2,7 @@
 import brain
 import db
 from markers import needs_llm
-from support import Sandbox
+from support import Sandbox, task_log
 
 POLICY = "対象が曖昧な発言は、質問してからタスクにしてほしい"
 
@@ -32,7 +32,7 @@ def test_update_needs_a_sign_for_each_field():
         assert (t["title"], t["due"]) == ("Esの返事の不具合を直す", "2099-01-09"), t
 
         brain._apply([_upd(a["id"], notes="ログは data/ にある")], sb.cfg, user_text="メモに、ログは data/ にあると書いて")
-        assert "ログは data/ にある" in db.get_task(a["id"])["notes"]
+        assert "ログは data/ にある" in task_log(a["id"])
 
 
 def test_policy_wish_is_not_a_task_change():

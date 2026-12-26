@@ -5,7 +5,7 @@ message later runs it from the start, so a message that already changed somethin
 left waiting."""
 from unittest.mock import patch
 
-from support import Sandbox
+from support import Sandbox, task_log
 
 import brain  # noqa: E402
 import db  # noqa: E402
@@ -14,7 +14,7 @@ import skills  # noqa: E402
 
 
 def _notes(task_id):
-    return [l for l in db.get_task(task_id)["notes"].splitlines() if "構成は3章" in l]
+    return [l for l in task_log(task_id).splitlines() if "構成は3章" in l]
 
 
 def test_skill_memo_then_model_failure_is_not_run_again():

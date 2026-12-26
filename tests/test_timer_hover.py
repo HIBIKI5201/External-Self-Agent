@@ -58,5 +58,5 @@ def test_finished_task_is_not_named_but_still_gets_the_focus_record():
             pomodoro.tick(CFG)
         ev = next(c for c in push.call_args_list if c.args[0] == "focus_end")
         assert ev.kwargs["task"] == "" and ev.kwargs["task_id"] is None
-        assert "集中" in db.get_task(task["id"])["notes"]
+        assert "集中" in (db.get_task(task["id"])["last_log"] or "")  # the focus record goes to the progress log
         assert "終わった？" not in json.dumps(db.recent_messages(10, roles=("es",)), ensure_ascii=False)

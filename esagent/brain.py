@@ -145,6 +145,8 @@ def _task_line(t, notes=False):
         line += f" ({', '.join(extra)})"
     if notes and t["notes"].strip():
         line += f"\n    メモ: {t['notes'].strip()[-200:]}"
+    if (t.get("last_log") or "").strip():  # where the task stands, also in the router's short list
+        line += f"\n    最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()[-(120 if notes else 60):]}"
     return line
 
 
@@ -1206,6 +1208,8 @@ def _action_reply(cfg, text, history, intent, events, touched):
 
 def _first_step(cfg, text, task, forbidden=()):
     memo = task["notes"].strip()[-200:]
+    if (task.get("last_log") or "").strip():  # where it stands now (#388): the memo no longer has it
+        memo = (memo + "\n" if memo else "") + f"Latest progress: {task['last_log'].strip()[-160:]}"
     about = projects.context_lines([task["project"]])
     project_note = f"\nProject note (what this project is about): {about[2:]}" if about else ""
     note_hint = ("This is an essay/note topic: suggest writing three bullet points based on the memo."
@@ -1686,6 +1690,8 @@ def _lookup_flow(text, history):
             memo = (t["notes"] or "").strip()
             lines += [f"　メモ: {memo.splitlines()[0]}" if memo else "　メモ: 未設定"]
             lines += [f"　　{line}" for line in memo.splitlines()[1:]]
+            if (t.get("last_log") or "").strip():
+                lines.append(f"　最新の経過（{t['last_log_at'][5:10].replace('-', '/')}）: {t['last_log'].strip()}")
     return "\n".join(lines)
 
 
