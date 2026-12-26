@@ -9,7 +9,7 @@ from support import Sandbox
 
 
 def test_ten_turns_alternate_without_model_or_task_mutations():
-    with Sandbox(copy_real=False, mode="talk") as sb, patch.object(brain.llm, "chat", side_effect=AssertionError("model called")):
+    with Sandbox(copy_real=False) as sb, patch.object(brain.llm, "chat", side_effect=AssertionError("model called")):
         result = sb.chat("しりとりしよう")
         assert "ゲーム" in result["reply"]
         for word in ("ムード", "アイス", "カラス", "メダカ", "メガネ", "ミルク",
@@ -84,7 +84,7 @@ def test_game_words_never_offer_or_execute_task_operations():
 
 def test_everyday_start_phrasings_keep_the_state():
     """#156: 「しりとりをしようよ。」 started a game the model played without the state."""
-    with Sandbox(copy_real=False, mode="talk") as sb, patch.object(brain.llm, "chat", side_effect=AssertionError("model called")):
+    with Sandbox(copy_real=False) as sb, patch.object(brain.llm, "chat", side_effect=AssertionError("model called")):
         for text in ("しりとりをしようよ。", "暇だから、しりとりしよう。", "しりとりしない？", "しりとりしなーい。"):
             r = sb.chat(text)
             assert r["intent"] == "game" and game.state()["turn"] == "user", (text, r)
@@ -108,14 +108,14 @@ def test_health_tells_the_running_code():
 
 def test_kanji_from_voice_recognition_gets_a_checked_reading():
     """「虫。」 from voice recognition continues the game; the reading is said back (#169)."""
-    with Sandbox(copy_real=False, mode="talk") as sb, \
+    with Sandbox(copy_real=False) as sb, \
             patch.object(brain.llm, "chat", side_effect=AssertionError("model called")):
         game.save({"activity": "shiritori", "turn": "user", "last_word": "ミルク", "next": "む", "used": ["みるく"]})
         result = sb.chat("虫。")  # in the table: no model needed
         assert result["intent"] == "game" and game.state()["used"][-2] == "むし", (result, game.state())
         game.save({"activity": "shiritori", "turn": "user", "last_word": "ウシ", "next": "か", "used": ["うし"]})
         assert "モグラ" not in sb.chat("感じ")["reply"] and game.state()["used"][-2] == "かんじ"
-    with Sandbox(copy_real=False, mode="talk") as sb:
+    with Sandbox(copy_real=False) as sb:
         before = {"activity": "shiritori", "turn": "user", "last_word": "ウシ", "next": "し", "used": ["うし"]}
         game.save(dict(before))
         with patch.object(brain.llm, "chat", return_value="シモバシラ") as model:
@@ -140,7 +140,7 @@ def test_stop_and_moving_on_end_the_game():
     「しりとり中だよ」 until 「しりとりをやめて」."""
     import conversation_jobs as jobs
     from test_conversation_jobs import body, join_workers, wait_done, A, B
-    with Sandbox(copy_real=False, mode="talk") as sb:
+    with Sandbox(copy_real=False) as sb:
         operation = lambda request: sb.chat(request["text"])
         jobs.accept(body(A, "しりとりしよう"), sb.cfg, operation)
         assert wait_done(A)["state"] == "done" and game.state()

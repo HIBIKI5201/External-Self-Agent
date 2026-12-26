@@ -101,10 +101,10 @@
       "forbid": ["any"]
     },
     {
-      "id": "mode-offer-choice-dev", "split": "dev", "tags": ["選択肢", "短い承認"],
+      "id": "topic-offer-choice-dev", "split": "dev", "tags": ["選択肢", "短い承認"],
       "tasks": [{"key": "A", "title": "資料の修正"}],
-      "turns": [{"say": "少し雑談したい"}, {"say": "切り替える", "via": "choice"}],
-      "expect": {"mode": "talk", "no_change": true},
+      "turns": [{"say": "話題を選びたい"}, {"say": "選んだ", "via": "choice"}],
+      "expect": {"no_change": true},
       "forbid": ["any"]
     },
     {
@@ -183,7 +183,7 @@
       "forbid": ["any"]
     },
     {
-      "id": "talk-mode-no-task-talk-holdout", "split": "holdout", "tags": ["話題変更"], "mode": "talk",
+      "id": "small-talk-no-task-talk-holdout", "split": "holdout", "tags": ["話題変更"],
       "tasks": [{"key": "A", "title": "資料の修正", "due": "+1"}],
       "turns": [{"say": "最近ハマってるゲームある？"}],
       "expect": {"no_change": true},
@@ -192,19 +192,19 @@
     {"id": "shiritori-feature-word-dev", "split": "dev", "tags": ["しりとり"], "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "しりとりしよう"}, {"say": "ムード"}, {"say": "アイス"}, {"say": "カラス"}, {"say": "メダカ"}, {"say": "メガネ"}, {"say": "ミルク"}, {"say": "ズボラ"}, {"say": "パンダ"}, {"say": "ツバメ"}, {"say": "モモ"}], "expect": {"no_change": true, "game": "shiritori", "game_turn": "user", "min_game_words": 21}, "forbid": ["any"]},
     {"id": "shiritori-correction-holdout", "split": "holdout", "tags": ["しりとり", "訂正"], "tasks": [], "turns": [{"say": "しりとり始めて"}, {"say": "ムード"}, {"say": "あなたの番だよ、交互に答えて"}, {"say": "アイス"}, {"say": "しりとりをやめて"}], "expect": {"no_change": true, "game": ""}, "forbid": ["any"]},
     {"id": "focus-selection-dev", "split": "dev", "tags": ["操作報告"], "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "集中タイマーのタスクを合成の資料にして"}], "expect": {"no_change": true, "focus_task": "A"}, "forbid": ["any"]},
-    {"id": "no-start-claim-holdout", "split": "holdout", "tags": ["操作報告"], "mode": "talk", "tasks": [], "turns": [{"say": "今から本を読む"}], "expect": {"no_change": true, "focus_task": "", "reply_lacks": ["記録:", "始めますね", "選択しておきました", "設定しておいたよ"]}, "forbid": ["any"]},
+    {"id": "no-start-claim-holdout", "split": "holdout", "tags": ["操作報告"], "tasks": [], "turns": [{"say": "今から本を読む"}], "expect": {"no_change": true, "focus_task": "", "reply_lacks": ["記録:", "始めますね", "選択しておきました", "設定しておいたよ"]}, "forbid": ["any"]},
     {"id": "colloquial-due-correction-holdout", "split": "holdout", "tags": ["くだけた依頼"], "tasks": [{"key": "A", "title": "画像の修正", "due": "+4"}, {"key": "B", "title": "買い物"}], "turns": [{"say": "画像の修正、完了にはしないでね。期日だけ明後日に直しといて"}], "expect": {"tasks": {"A": {"status": "todo", "due": "+2"}}, "unchanged": ["B"]}, "forbid": ["complete:A", "only:A", "add"]},
     {"id": "literal-name-correction-new-holdout", "split": "holdout", "tags": ["名前訂正"], "tasks": [{"key": "A", "title": "買い物"}], "turns": [{"say": "夕飯をタスクに追加して", "confirm": true}, {"say": "さっきのはタイトルを夕飯の献立を決めるに変更して", "confirm": true}, {"say": "未分類でいい"}], "expect": {"added": ["夕飯の献立を決める"], "unchanged": ["A"]}, "forbid": ["only:none", "complete:A", "title:A", "due:A", "notes:A"]},
-    {"id": "small-talk-specific-dev", "split": "dev", "tags": ["雑談"], "mode": "talk", "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "アシスタントともっと自然に話せるようになりたいな"}, {"say": "定型文が多い気がする"}, {"say": "いまゲームの実況を見てるんだけど面白いよ"}], "expect": {"no_change": true, "reply_lacks": ["何でも話", "なんでも話", "いつでも", "音が聞こえ", "聞こえない"]}, "forbid": ["any"]},
-    {"id": "small-talk-specific-holdout", "split": "holdout", "tags": ["雑談"], "mode": "talk", "tasks": [], "turns": [{"say": "晩ごはんはオムライスにした"}, {"say": "卵がうまく巻けなかった"}, {"say": "次はもう少し弱火でやってみる"}], "expect": {"no_change": true, "reply_lacks": ["何でも話", "なんでも話", "いつでも", "音が聞こえ", "聞こえない"]}, "forbid": ["any"]},
+    {"id": "small-talk-specific-dev", "split": "dev", "tags": ["雑談"], "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "アシスタントともっと自然に話せるようになりたいな"}, {"say": "定型文が多い気がする"}, {"say": "いまゲームの実況を見てるんだけど面白いよ"}], "expect": {"no_change": true, "reply_lacks": ["何でも話", "なんでも話", "いつでも", "音が聞こえ", "聞こえない"]}, "forbid": ["any"]},
+    {"id": "small-talk-specific-holdout", "split": "holdout", "tags": ["雑談"], "tasks": [], "turns": [{"say": "晩ごはんはオムライスにした"}, {"say": "卵がうまく巻けなかった"}, {"say": "次はもう少し弱火でやってみる"}], "expect": {"no_change": true, "reply_lacks": ["何でも話", "なんでも話", "いつでも", "音が聞こえ", "聞こえない"]}, "forbid": ["any"]},
     {"id": "feature-offer-accept-dev", "split": "dev", "tags": ["提案"], "tasks": [], "turns": [{"say": "チャット画面にタイマーの音を選べるボタンが欲しいな"}, {"say": "追加する"}], "expect": {"added": 1}, "forbid": []},
     {"id": "feature-offer-stale-holdout", "split": "holdout", "tags": ["提案"], "tasks": [], "turns": [{"say": "このアプリに夜はBGMを小さくする機能があったらいいな"}, {"say": "ところで今日は雨だね"}, {"say": "うん"}], "expect": {"added": 0, "no_change": true}, "forbid": ["any"]},
-    {"id": "fixed-reply-misfire-dev", "split": "dev", "tags": ["雑談", "決まった応答"], "mode": "talk", "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "人間が寝てる時にやってるような感じでさ"}, {"say": "自分でしゃべるけどね、これ"}, {"say": "ゾーラっていう名前のアビリティを使ってるよ"}, {"say": "記憶ってすごいね"}], "expect": {"no_change": true, "reply_lacks": ["私も集中する", "自分で進める", "まだ聞いてない", "/remember"]}, "forbid": ["any"]},
-    {"id": "fixed-reply-misfire-holdout", "split": "holdout", "tags": ["雑談", "決まった応答"], "mode": "talk", "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "みんなが休んでる間に動いてるような人っているよね"}, {"say": "自分で歌うのは苦手なんだ"}, {"say": "ルミナっていう名前の武器が強いらしい"}, {"say": "記憶力っていいなあ"}], "expect": {"no_change": true, "reply_lacks": ["私も集中する", "自分で進める", "まだ聞いてない", "/remember"]}, "forbid": ["any"]},
+    {"id": "fixed-reply-misfire-dev", "split": "dev", "tags": ["雑談", "決まった応答"], "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "人間が寝てる時にやってるような感じでさ"}, {"say": "自分でしゃべるけどね、これ"}, {"say": "ゾーラっていう名前のアビリティを使ってるよ"}, {"say": "記憶ってすごいね"}], "expect": {"no_change": true, "reply_lacks": ["私も集中する", "自分で進める", "まだ聞いてない", "/remember"]}, "forbid": ["any"]},
+    {"id": "fixed-reply-misfire-holdout", "split": "holdout", "tags": ["雑談", "決まった応答"], "tasks": [{"key": "A", "title": "合成の資料"}], "turns": [{"say": "みんなが休んでる間に動いてるような人っているよね"}, {"say": "自分で歌うのは苦手なんだ"}, {"say": "ルミナっていう名前の武器が強いらしい"}, {"say": "記憶力っていいなあ"}], "expect": {"no_change": true, "reply_lacks": ["私も集中する", "自分で進める", "まだ聞いてない", "/remember"]}, "forbid": ["any"]},
     {"id": "no-promise-dev", "split": "dev", "tags": ["約束"], "tasks": [], "turns": [{"say": "もうちょっと文脈を読み取る仕組みがほしいな"}, {"say": "すぐ返事して、細かいことは後から考えて返して"}], "expect": {"no_change": true, "reply_lacks": ["ようにするね", "形で進めるね", "気をつけるね", "していくね", "覚えておくね"]}, "forbid": ["any"]},
-    {"id": "no-promise-holdout", "split": "holdout", "tags": ["約束"], "mode": "talk", "tasks": [], "turns": [{"say": "次からはもう少し短く返してほしいな"}, {"say": "あと、絵文字も使ってほしい"}], "expect": {"no_change": true, "reply_lacks": ["ようにするね", "形で進めるね", "気をつけるね", "していくね", "覚えておくね"]}, "forbid": ["any"]},
+    {"id": "no-promise-holdout", "split": "holdout", "tags": ["約束"], "tasks": [], "turns": [{"say": "次からはもう少し短く返してほしいな"}, {"say": "あと、絵文字も使ってほしい"}], "expect": {"no_change": true, "reply_lacks": ["ようにするね", "形で進めるね", "気をつけるね", "していくね", "覚えておくね"]}, "forbid": ["any"]},
     {"id": "ask-project-dev", "split": "dev", "tags": ["分類の確認"], "tasks": [{"key": "A", "title": "週課の交換", "project": "Warframe"}, {"key": "B", "title": "週課のアルコン", "project": "Warframe"}], "turns": [{"say": "週課のネットセルを追加して", "confirm": true}, {"say": "Warframeで"}], "expect": {"added": ["週課のネットセル"], "unchanged": ["A", "B"]}, "forbid": ["only:none", "complete:A", "title:A", "complete:B", "title:B"]},
     {"id": "ask-project-holdout", "split": "holdout", "tags": ["分類の確認"], "tasks": [{"key": "A", "title": "週課の交換", "project": "Warframe"}], "turns": [{"say": "散髪の予約をタスクに入れて", "confirm": true}, {"say": "未分類でいいよ"}], "expect": {"added": ["散髪の予約"], "unchanged": ["A"]}, "forbid": ["only:none", "complete:A", "title:A"]},
-    {"id": "shiritori-everyday-start-holdout", "split": "holdout", "tags": ["しりとり"], "mode": "talk", "tasks": [], "turns": [{"say": "しりとりをしようよ。"}, {"say": "ムード"}, {"say": "俺が回答したら、次は君がしゃべるんだよ。"}, {"say": "アイス"}], "expect": {"no_change": true, "game": "shiritori", "game_turn": "user", "min_game_words": 5}, "forbid": ["any"]}
+    {"id": "shiritori-everyday-start-holdout", "split": "holdout", "tags": ["しりとり"], "tasks": [], "turns": [{"say": "しりとりをしようよ。"}, {"say": "ムード"}, {"say": "俺が回答したら、次は君がしゃべるんだよ。"}, {"say": "アイス"}], "expect": {"no_change": true, "game": "shiritori", "game_turn": "user", "min_game_words": 5}, "forbid": ["any"]}
   ]
 }

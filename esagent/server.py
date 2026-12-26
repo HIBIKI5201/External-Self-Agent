@@ -94,7 +94,6 @@ def state():
         "youtube": youtube.status(),
         "playback": playback.current.snapshot(),
         "choices": choices.public(),
-        "mode": brain.shown_mode(),
         "companion": companion.stats(),
         "activity": activity.stats(),
         "voice": voice.status(CFG),
@@ -711,15 +710,6 @@ def _admin_config(body):
     return {"changed": changed, "fields": admin.config(CFG)}
 
 
-def _mode(body):
-    mode = body.get("mode")
-    if mode not in brain.MODES:
-        raise ValueError("mode must be work or talk")
-    reply, deferred = brain.request_mode(mode)  # does not wait for a reply in progress (#199)
-    voice.say(CFG, reply)
-    return {"mode": mode, "reply": reply, "deferred": deferred}
-
-
 def _pet_enabled(body):
     on = bool(body.get("enabled"))
     db.set_setting("pet_enabled", "1" if on else "0")
@@ -834,7 +824,6 @@ POST = _table({
     "/api/admin/project/draft": Route(_project_draft, syncs=True),
     "/api/admin/config": Route(_admin_config, syncs=True),
     "/api/usage/llm/limits": Route(_usage_llm_limits),
-    "/api/mode": Route(_mode),
     "/api/pet/enabled": Route(_pet_enabled),
     "/api/pet/chat": Route(_pet_chat),
     "/api/pet/hearing": Route(lambda body: pet_react.heard()),  # the voice chat hears the user (#279)

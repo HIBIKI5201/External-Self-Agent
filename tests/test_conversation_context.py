@@ -101,7 +101,7 @@ from markers import needs_llm
 
 @needs_llm
 def test_model_resumes_topic_after_long_reply_and_uses_latest_correction():
-    with Sandbox(copy_real=False, mode="talk") as sb:
+    with Sandbox(copy_real=False) as sb:
         db.add_message("user", "ゲームは「青の冒険」を遊んでいる")
         db.add_message("assistant", "長い説明。" * 1200)
         db.add_message("user", "訂正、ゲームは「緑の冒険」だった")

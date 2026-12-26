@@ -38,7 +38,6 @@ def test_unasked_self_limits_are_dropped_but_asked_ones_stay():
 def test_real_model_small_talk_avoids_stock_closings():
     """The same three small-talk turns: no stock closing, no line repeated from a previous reply."""
     with Sandbox(copy_real=False) as sb:
-        db.set_setting("chat_mode", "talk")
         replies = [sb.chat(t)["reply"] for t in ("今日はカレーを作ったよ", "スパイスから作ってみた", "ちょっと辛すぎたかも")]
         for r in replies:
             assert not brain._GENERIC_CLOSER_RE.search(r) or any(w in r for w in ("カレー", "スパイス", "辛")), replies

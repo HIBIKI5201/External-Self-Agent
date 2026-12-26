@@ -11,8 +11,8 @@ ASK = "今回の合言葉だけ答えて。"
 SMALL_TALK = ["今日は授業だった", "Verseの勉強をしてる", "眠いなあ", "お腹すいた", "雨が降ってきた", "明日は晴れるかな"]
 
 
-def _ask_after(between, mode="work"):
-    with Sandbox(mode=mode) as sb:
+def _ask_after(between):
+    with Sandbox() as sb:
         sb.chat(SAY.replace("覚えておいて。", ""))
         for text in between:
             sb.chat(text)
@@ -36,16 +36,10 @@ def test_remembers_after_task_change_and_chat():
 
 
 @needs_llm
-def test_remembers_after_six_exchanges_work_mode():
+def test_remembers_after_six_exchanges_of_small_talk():
     reached, reply = _ask_after(SMALL_TALK)
     assert reached, "the earlier turn did not reach the model"
     assert SECRET in reply, reply
-
-
-@needs_llm
-def test_remembers_after_six_exchanges_talk_mode():
-    reached, reply = _ask_after(SMALL_TALK, mode="talk")
-    assert reached and SECRET in reply, reply
 
 
 @needs_llm

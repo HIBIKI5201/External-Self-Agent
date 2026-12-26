@@ -20,7 +20,7 @@ def _routed(intent, actions):
 
 def test_spoken_noise_adds_nothing():
     # 雑談モード with no similar task: #115's project question is skipped, as in the report.
-    with Sandbox(copy_real=False, mode="talk") as sb:
+    with Sandbox(copy_real=False) as sb:
         db.ensure_project("就活")
         before = len(db.list_tasks(include_done=True))
         add = [{"type": "add_task", "title": "旅行したい", "project": "就活", "due": TOMORROW}]

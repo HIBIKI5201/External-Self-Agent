@@ -11,7 +11,6 @@ import contextvars
 import datetime as dt
 import json
 import re
-import threading
 from dataclasses import dataclass, field
 
 import db
@@ -112,7 +111,7 @@ What you CAN do:
 - Hand coding, file and research work to Claude Code (a strong coding agent the user can open with one click).
 - Your chat window has: "/" slash commands (type "/" or "/help" to see them), sending new messages
   while you are still thinking (they queue up), a live timer showing how long you are thinking,
-  a 雑談モード (/talk), and memory ("覚えておいて" or /remember).
+  and memory ("覚えておいて" or /remember). There are no modes to switch: you follow the talk (#391).
 - A focus timer (集中タイマー): the user starts, pauses, resumes or resets it and asks the time left in words
   (「集中始めて」「タイマー一時停止」「再開して」「リセットして」「あと何分？」), in the window or from the
   desktop cat. The program does those operations, not you; its state now is given below.
@@ -288,11 +287,13 @@ def _long_plans_block():
 
 
 def _closeness_line(today=None):
-    """Which side of Es leads this reply (#140): the secretary while working, closer at night or in 雑談モード."""
+    """Which side of Es leads this reply (#140). There is no mode switch (#391): the conversation decides,
+    and late at night the closer side leads."""
     hour = dt.datetime.now().hour
-    if shown_mode() == "talk" or hour >= 22 or hour < 5:
-        return "Now: small talk or late at night, so be the warmer, closer side (still never pushy)."
-    return "Now: working hours in 作業モード, so be the brief, practical secretary side."
+    if hour >= 22 or hour < 5:
+        return "Now: late at night, so be the warmer, closer side (still never pushy)."
+    return ("Now: when the talk is about tasks or work, be the brief, practical secretary side; "
+            "in small talk, be the warmer, closer side and do not bring up tasks yourself.")
 
 
 def _timer_line():
@@ -457,18 +458,14 @@ def _project_question(actions, user_text, context_text=""):
     for t in similar:
         counts[t["project"]] = counts.get(t["project"], 0) + 1
     cands = sorted(counts, key=lambda p: -counts[p])
-    talking = db.get_setting("chat_mode", "work") == "talk"
-    if talking and not cands:
-        return None
     guess = (action.get("project") or "").strip()
     if guess in projects and guess not in cands:
         cands.append(guess)
-    if not talking:
-        busy = {}
-        for t in open_tasks:
-            if t["project"]:
-                busy[t["project"]] = busy.get(t["project"], 0) + 1
-        cands += [p for p in sorted(busy, key=lambda p: -busy[p]) if p not in cands]
+    busy = {}
+    for t in open_tasks:
+        if t["project"]:
+            busy[t["project"]] = busy.get(t["project"], 0) + 1
+    cands += [p for p in sorted(busy, key=lambda p: -busy[p]) if p not in cands]
     cands = cands[:3]
     if not cands:
         return None
@@ -616,8 +613,6 @@ def _policy_flow(text):
     """A wish about how Es behaves is not a task change (#20): explain and offer to register it."""
     if not (_POLICY_WISH_RE.search(text) and _POLICY_RE.search(text)):
         return None
-    if db.get_setting("chat_mode", "work") == "talk":  # no offers of Es's own in 雑談モード (#112, #114)
-        return "希望はわかったよ。" + NO_PROMISE_NOTE
     db.set_setting("pending_feature", text)
     task_context.begin(text, conversation_state.message_id())
     return ("希望はわかったよ。ただ、ボクの受け答えの決まりは E.S. Agent のプログラムで決まっていて、"
@@ -629,72 +624,9 @@ _TALK_START_RE = re.compile(r"雑談|おしゃべり|話そう|話したい|話�
                             r"(?:作業|仕事|タスク)の話は(?:一旦|いったん|もう|ちょっと)?(?:やめ|休|置|おしまい|終わり)")
 _CONSULT_RE = re.compile(r"まず相談|相談(?:を)?(?:続け|したい|させて|に乗って)")
 _TOPIC_RE = re.compile(r"話題|会話|今の話|この話|さっきの話")
-_MODE_TALK_RE = re.compile(r"雑談モード")
 _MODE_CLAIM_RE = re.compile(r"[^。！!\n]*(雑談|作業|通常)モード(が|に|へ)[^。！!\n]*(開始|スタート|切り替|入り|なり|しました|します)[^。！!\n]*[。！!]?")
-_MODE_WORK_RE = re.compile(r"(作業|通常|仕事)モード")
-MODES = {"work": "作業モード", "talk": "雑談モード"}
 
 
-def set_mode(mode):
-    """Switch chat mode explicitly and leave a marker line in the chat. Returns the reply."""
-    if db.get_setting("chat_mode", "work") == mode:
-        return f"もう{MODES[mode]}だよ。"
-    db.set_setting("chat_mode", mode)
-    db.add_message("notice", f"— {MODES[mode]}に切り替えました —")
-    return _mode_reply(mode)
-
-
-def _mode_reply(mode):
-    if mode == "talk":
-        return "雑談モードにしたよ。タスクの話はこっちから振らないね。作業モードに戻るときは上のボタンか /work で。"
-    return "作業モードに戻したよ。タスクの相談や「何からやる？」はいつでもどうぞ。"
-
-
-def shown_mode():
-    """The mode the header shows: a switch asked for while Es is replying counts at once (#199)."""
-    return db.get_setting("pending_mode") or db.get_setting("chat_mode", "work")
-
-
-def _switch_mode(mode):
-    """Under choices.lock: drop the open offers and the task in focus, then switch."""
-    choices.invalidate()
-    task_context.clear()
-    return set_mode(mode)
-
-
-def settle_mode():
-    """Under choices.lock: carry out a switch that waited for a reply, so its marker line comes
-    after that reply (#199). Does nothing when no switch is waiting."""
-    mode = db.get_setting("pending_mode")
-    if not mode:
-        return
-    with jobs.detached():  # the switch is the user's, not part of the request being answered
-        db.set_setting("pending_mode", "")
-        _switch_mode(mode)
-
-
-def request_mode(mode):
-    """The header's 作業／雑談 switch (POST /api/mode). Returns (reply, deferred).
-
-    While Es is making a reply she holds choices.lock for the whole of it (model requests can take
-    a minute). The switch then does not wait: the header shows the new mode at once, the reply in
-    progress finishes in the mode it was asked in, and the switch happens right after it (#199)."""
-    if choices.lock.acquire(blocking=False):
-        try:
-            db.set_setting("pending_mode", "")
-            return _switch_mode(mode), False
-        finally:
-            choices.lock.release()
-    current = db.get_setting("chat_mode", "work")
-    db.set_setting("pending_mode", "" if mode == current else mode)
-
-    def wait_and_settle():
-        with choices.lock:
-            settle_mode()
-    threading.Thread(target=wait_and_settle, name="mode-switch", daemon=True).start()
-    if mode == current:
-        return f"今の返事は{MODES[mode]}のまま作り終えるね。", True
-    return _mode_reply(mode) + "（いま作っている返事を出してから切り替えるね）", True
 _WISH_RE = re.compile(r"欲しい|ほしい|あればいい|あったらいい|いいな$|いいなあ|できたらいい|"
                       r"あった方が|あったほうが|方がいい|ほうがいい|方が良い|ほうが良い|と思う")
 _YES_RE = re.compile(r"^(はい|うん|そうだね|そうして|お願い|おねがい|OK|ok|いいよ|それで|よろしく)")
@@ -717,12 +649,6 @@ _FORGET_RE = re.compile(r"忘れて|後回し|今はいい|いったん置|一�
 _ACK_RE = re.compile(r"(?:もう(?:動いて|始めて|やって|始まって)(?:る|います)?|始めた|やってる|動いてる)"
                      r"(?:よ|ね|から|ところ)*[。！!〜ー\s]*$")
 _MEMORY_ASK_RE = re.compile(r"[？?]|どう(?:なって|やって|すれば|したら)|教えて|できる|仕組みは|して(?:ほしい|ください|おいて|ね)?[。！!\s]*$")
-_FROM_NOW_RE = re.compile(r"これからは|今後は|次からは|次回から")
-
-
-def _talking():
-    """雑談モード: fixed replies that do not change anything are left to the conversation (#113)."""
-    return db.get_setting("chat_mode", "work") == "talk"
 
 
 def _said_just_before(reply, history):
@@ -910,10 +836,9 @@ def _route_once(cfg, text, today, history, feedback):
     draft = parsed.get("reply") if isinstance(parsed.get("reply"), str) else ""
     if intent == "chat" and draft.strip() and not parsed.get("actions"):
         _DRAFT.set(draft.strip())  # only the model's own chat: a reply written for another intent is not reused
-    talking = db.get_setting("chat_mode") == "talk"
     # 「資料の修正」 is a task name, not a request to fix something (#80).
     said = _without_titles(text)
-    if (talking or _TALK_START_RE.search(text)) and not _ACTION_HINT_RE.search(said):
+    if _TALK_START_RE.search(text) and not _ACTION_HINT_RE.search(said):
         return "chat", "", []  # small talk: never push tasks at the user
     if not _ACTION_HINT_RE.search(said):
         # The model often reads "〜したい" or plain questions as requests to add tasks.
@@ -1343,8 +1268,6 @@ def _summary_reply(today):
 
 def _postprocess_chat_reply(reply, text, history, events, intent, evidence):
     reply = _MODE_CLAIM_RE.sub("", reply).strip()
-    if _TALK_START_RE.search(text) and db.get_setting("chat_mode", "work") == "work":
-        reply += "\n（雑談モードにする？上のボタンか「雑談モードにして」で切り替えられるよ）"
     reply = clean_model_reply(reply, events, asked=bool(_OPERATION_ASK_RE.search(text)))
     reply, offered = strip_model_offers(reply)
     reply, promised = strip_promises(reply)
@@ -1357,7 +1280,7 @@ def _postprocess_chat_reply(reply, text, history, events, intent, evidence):
         # 「今後は〜するね」 had nothing behind it (#114): say it honestly, offer the change as a task.
         reply = (reply + "\n" + NO_PROMISE_NOTE).strip()
         offered = True
-    if offered and db.get_setting("chat_mode", "work") != "talk" and _WISH_ABOUT_ES_RE.search(text) \
+    if offered and _WISH_ABOUT_ES_RE.search(text) \
             and (_WISH_RE.search(text) or behavior_wish(text)):
         # The model offered to register the wish; make it a real, approvable offer (#112).
         db.set_setting("pending_feature", text)
@@ -1437,7 +1360,7 @@ def _answer_behavior_wish(text, result):
             or result.get("intent") in ("policy", "feature", "chat", "advise", "status"):
         return
     note = NO_PROMISE_NOTE
-    if db.get_setting("chat_mode", "work") != "talk" and not db.get_setting("pending_feature"):
+    if not db.get_setting("pending_feature"):
         wish = next(c for c in re.split(r"[。！!\n]", text) if c.strip() and _FUTURE_WISH_RE.search(c))
         db.set_setting("pending_feature", wish.strip())
         task_context.begin(wish.strip(), conversation_state.message_id())
@@ -1856,9 +1779,8 @@ def _feature_flow(cfg, text, via=None):
                 [f"＋ #{t['id']} {t['title']}（EsAgent）"])
     if pending:
         db.set_setting("pending_feature", "")
-    # In 雑談モード Es does not offer to register wishes by itself (#112).
     if _WISH_RE.search(text) and _FEATURE_RE.search(text) and not _REFERENCE_RE.search(text) \
-            and not _REGISTER_RE.search(text) and db.get_setting("chat_mode", "work") != "talk":
+            and not _REGISTER_RE.search(text):
         db.set_setting("pending_feature", text)
         task_context.begin(text, conversation_state.message_id())
         return ("いいね、それ。でもボクは自分の画面やプログラムを直せないんだ。\n"
@@ -1950,8 +1872,6 @@ def _choice_reply(selected, cfg, message_id=None):
             reply = 'わかった、覚えないでおくね。'
         else:
             reply = 'わかった、今回はやめておくね。何も変更していないよ。'
-    elif kind == 'mode' and payload.get('mode') in MODES:
-        reply = set_mode(payload['mode'])
     elif kind == 'focus':
         t = db.get_task(payload.get('task_id', 0))
         if t and t['status'] != 'done' and t['title'] == payload.get('title'):
@@ -1993,8 +1913,6 @@ def _choice_reply(selected, cfg, message_id=None):
     db.add_message('notice' if kind == 'stale' else 'assistant', reply)
     if events:
         db.add_message('notice', '\n'.join(events))
-    if kind == 'mode' and value != 'cancel' and payload.get('mode') == 'talk':
-        choices.publish('topic')
     return {'reply': reply, 'events': events, 'handoffs': [], 'ui': ui, 'intent': 'choice'}
 
 
@@ -2009,7 +1927,6 @@ def chat(text, cfg, message_id=None, queued_at=None, selection=None, via=None):
     if selection is None and message_id is None and is_status_question(text):
         return _status_answer(text, queued_at, received)
     with choices.lock, conversation_state.lock:
-        settle_mode()  # a switch pressed before this message was taken up applies to it (#199)
         conversation_context.STATS.set({})
         started = db.now()
         conversation_state.stage("判断中")
@@ -2039,7 +1956,6 @@ def chat(text, cfg, message_id=None, queued_at=None, selection=None, via=None):
         finally:
             ftimer.cancel()
             _ACTIVE_FILLER.reset(ftok)
-            settle_mode()  # a switch pressed while this reply was made comes after it (#199)
             mid = conversation_state.message_id()
             if mid:
                 done = None if result is None or result.get("pending") else db.now()
@@ -2229,7 +2145,6 @@ class Fixed:
     clear: bool = False  # the talk moved on: drop the task details being gathered (task_context)
     ui: dict = None
     offer: tuple = None  # (kind, value) published as choices under the reply
-    mode: str = None
 
 
 def _fixed_game(t):
@@ -2288,25 +2203,10 @@ def _fixed_timer(t):
     return None if reply is None else Fixed(reply, "timer", clear=True)
 
 
-def _fixed_mode_proposal(t):
-    proposed = choices.proposed_mode(t.text)
-    if not proposed:
-        return None
-    return Fixed(f"{MODES[proposed]}に切り替える？選ぶまでモードは変えていないよ。", "proposal", clear=True,
-                 offer=("mode", {"mode": proposed}))
-
-
 def _fixed_topic_proposal(t):
     if not re.fullmatch(r"(?:話題を選びたい|話題を選ばせて|話題を選んで)[。！!\s]*", t.text):
         return None
     return Fixed("どんな話をしよう？選んでも、自由に書いてくれてもいいよ。", "proposal", clear=True, offer=("topic", None))
-
-
-def _fixed_mode(t):
-    wants = choices.explicit_mode(t.text)
-    if not wants or _ACTION_HINT_RE.search(t.text):
-        return None
-    return Fixed(set_mode(wants), "mode", clear=True, mode=wants)
 
 
 def _fixed_feature_context(t):
@@ -2414,7 +2314,7 @@ def _fixed_guarded_write(t):
 
 
 def _fixed_ack(t):
-    if _ACK_RE.search(t.text) and not _ACTION_HINT_RE.search(t.text) and not _talking():
+    if _ACK_RE.search(t.text) and not _ACTION_HINT_RE.search(t.text):
         return Fixed("了解、じゃあボクも集中するね。終わったら教えて。", "ack")
     return None
 
@@ -2445,12 +2345,12 @@ def _fixed_meaning(t):
 
 
 def _fixed_report(t):
-    report = None if _talking() else _report_flow(t.text)
+    report = _report_flow(t.text)
     return Fixed(report[0], "report") if report else None
 
 
 def _fixed_policy(t):
-    if db.get_setting("pending_feature") or (_talking() and not _FROM_NOW_RE.search(t.text)):
+    if db.get_setting("pending_feature"):
         return None
     policy = _policy_flow(t.text)
     return Fixed(policy, "policy") if policy else None
@@ -2492,9 +2392,7 @@ FIXED_REPLIES = (
     ("playback", _fixed_playback),                # 「今何の曲？」
     ("focus", _fixed_focus),                      # 「集中タイマーのタスクを〇〇にして」
     ("timer", _fixed_timer),                      # 「タイマー、再開して」「あと何分？」 (#172)
-    ("mode_proposal", _fixed_mode_proposal),
     ("topic_proposal", _fixed_topic_proposal),
-    ("mode", _fixed_mode),                        # 「雑談モードにして」
     ("feature_context", _fixed_feature_context),  # details for a wish being registered
     ("remember_command", _fixed_remember_command),
     ("action_log", _fixed_action_log),            # 「さっき何をした？」 (#70)
@@ -2542,8 +2440,6 @@ def _say_fixed(name, hit):
     result = {"reply": hit.reply, "events": list(hit.events), "handoffs": [], "intent": hit.intent, "fixed": name}
     if hit.ui is not None:
         result["ui"] = hit.ui
-    if hit.mode:
-        result["mode"] = hit.mode
     return result
 
 
@@ -2625,10 +2521,8 @@ def _chat(text, cfg, message_id=None, via=None):
 
     if late:
         reply = f"（さっきの「{text[:24]}」への返事）\n" + (reply or "")
-    talk_offer = (_TALK_START_RE.search(text) and db.get_setting('chat_mode', 'work') == 'work'
-                  and not db.get_setting('pending_focus') and not db.get_setting('pending_feature'))
     # Something the user said about themselves: offered with a button, never saved by itself (#47).
-    quiet = (late or talk_offer or events or intent in ACTION_INTENTS or intent == "remember"
+    quiet = (late or events or intent in ACTION_INTENTS or intent == "remember"
              or db.get_setting('pending_focus') or db.get_setting('pending_feature'))
     # A plan or goal for months ahead is offered as a long-term plan instead (#157).
     plan = None if quiet else long_plans.candidate(text)
@@ -2647,9 +2541,7 @@ def _chat(text, cfg, message_id=None, via=None):
         calendar_view.told_changes(told)  # only once the reply is stored
     if events:
         db.add_message("notice", "\n".join(events))
-    if talk_offer:
-        choices.publish('mode', {'mode': 'talk'})
-    elif plan:
+    if plan:
         choices.publish('long_plan', {'content': plan})
         long_plans.offered()
     elif remember:

@@ -262,10 +262,6 @@ def run_action(action, args, cfg):
         else:
             db.update_task(task["id"], notes_append=memo)
             reply = f"#{task['id']} {task['title']} の経過メモに追記しました。"
-    elif name == "/talk":
-        reply = brain.set_mode("talk")
-    elif name == "/work":
-        reply = brain.set_mode("work")
     elif name == "/remember":
         if not args:
             reply = "使い方: /remember 覚えておいてほしいこと"

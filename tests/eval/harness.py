@@ -201,7 +201,7 @@ def run(sc, model=None, cfg_overrides=None, fake_model=None):
     """Run one trial of a scenario. fake_model: a context manager factory that replaces the model
     (the CI invariant test); None uses the real model."""
     today = dt.date.today()
-    with Sandbox(copy_real=False, mode=sc.get("mode", "work")) as sb:
+    with Sandbox(copy_real=False) as sb:
         cfg = sb.cfg
         if model:
             cfg["model"] = model
@@ -226,8 +226,7 @@ def run(sc, model=None, cfg_overrides=None, fake_model=None):
             for turn in sc["turns"]:
                 turns.append(_turn(turn, keys, cfg))
         end = snapshot()
-        mode = db.get_setting("chat_mode", "work")
-        checks = score(sc, keys, start, end, turns, today, mode)
+        checks = score(sc, keys, start, end, turns, today)
     return {"scenario": sc["id"], "split": sc.get("split", "dev"), "tags": sc.get("tags", []),
             "ok": all(c["ok"] for c in checks), "checks": checks, "turns": turns,
             "metrics": classify(sc, start, end, turns), "violations": violations(sc, keys, start, end)}
@@ -275,7 +274,7 @@ def _check(name, ok, detail=""):
     return {"name": name, "ok": bool(ok), "detail": detail}
 
 
-def score(sc, keys, start, end, turns, today, mode):
+def score(sc, keys, start, end, turns, today):
     exp = sc.get("expect", {})
     if "focus_task" in exp:
         import pomodoro
@@ -326,8 +325,6 @@ def score(sc, keys, start, end, turns, today, mode):
     if exp.get("no_duplicate_titles"):
         titles = [r["title"] for r in end.values()]
         checks.append(_check("no duplicate titles", all(titles.count(t) == 1 for t in added), titles))
-    if "mode" in exp:
-        checks.append(_check(f"mode = {exp['mode']}", mode == exp["mode"], mode))
     if exp.get("not_pending"):
         checks.append(_check("nothing left waiting", not db.pending_messages(), len(db.pending_messages())))
     if "game" in exp:

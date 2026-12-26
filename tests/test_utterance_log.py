@@ -116,6 +116,6 @@ def test_done_and_not_yet_answer_the_focus_question():
 
 def test_a_murmur_does_not_cancel_the_open_offer():
     with Sandbox(copy_real=False) as sb:
-        offer = sb.chat("雑談したい")["choices"]
+        offer = sb.chat("話題を選びたい")["choices"]
         utterances.record("にゃ？", kind="murmur")
         assert choices.current() and choices.current()["id"] == offer["id"]

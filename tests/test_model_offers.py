@@ -53,17 +53,3 @@ def test_offer_after_another_topic_is_not_approved():
         with patch.object(llm, "chat", side_effect=AssertionError("no model")):
             r = sb.chat("うん")
         assert db.list_tasks() == [] and "特定できなかった" in r["reply"], r
-
-
-def test_talk_mode_offers_nothing_by_itself():
-    with Sandbox(copy_real=False) as sb:
-        db.set_setting("chat_mode", "talk")
-        offer = "それいいね！EsAgentにタスクとして追加する？「うん」で入れるよ。"
-        with patch.object(llm, "chat", side_effect=model(offer)):
-            r = sb.chat("君ともっと自然に話せるといいな")
-        assert "追加する？" not in r["reply"] and brain.FEATURE_OFFER not in r["reply"], r
-        assert not r["choices"], r
-        with patch.object(llm, "chat", side_effect=model("そうだね。")):
-            r = sb.chat("チャット画面にボタンが欲しいな")
-        assert brain.FEATURE_OFFER not in r["reply"] and "登録しておく" not in r["reply"], r
-        assert db.list_tasks() == []

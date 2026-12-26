@@ -55,7 +55,7 @@ TABLE = (
     ("集中タイマーのタスクを資料の修正にして", "focus"),
     ("タイマー、再開して", "timer"),
     ("話題を選びたい", "topic_proposal"),
-    ("雑談モードにして", "mode"),
+    ("雑談モードにして", "model"),  # no modes since #391: it is just talk
     ("これを覚えておいて：好きな色は青", "remember_command"),
     ("好きな色は青だって覚えておいて", "remember_command"),
     ("実際に何かタスクを変えた？", "action_log"),
@@ -124,6 +124,3 @@ def test_fixed_replies_are_saved_once_with_their_records():
         assert roles == [("user", "集中タイマーのタスクを資料の修正にして"), ("assistant", r["reply"]),
                          ("notice", "\n".join(r["events"]))], roles
         assert f"#{task['id']}" in r["events"][0]
-
-        r = sb.chat("雑談モードにして")
-        assert r["mode"] == "talk" and "ui" not in r, r

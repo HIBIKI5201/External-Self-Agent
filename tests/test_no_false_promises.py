@@ -49,11 +49,3 @@ def test_change_and_wish_in_one_message_are_both_answered():
         assert brain.NO_PROMISE_NOTE in r["reply"] and brain.FEATURE_OFFER in r["reply"] and r["choices"], r
         stored = db.recent_messages(5, roles=("assistant",))[-1]["content"]
         assert stored == r["reply"]
-
-
-def test_talk_mode_says_it_honestly_without_offering():
-    with Sandbox(copy_real=False, mode="talk") as sb:
-        with model("うん、これからはもっと短く返すようにするね！"):
-            r = sb.chat("これからはもっと短く返してね")
-        assert "ようにするね" not in r["reply"] and brain.NO_PROMISE_NOTE in r["reply"], r
-        assert brain.FEATURE_OFFER not in r["reply"] and not r["choices"], r

@@ -21,7 +21,7 @@ for (const tab of ['tasks', 'calendar', 'timer', 'agents']) {
 
 // Legacy DOM IDs must all remain intact for existing scripts.
 for (const id of [
-  'status', 'gstatus', 'lstatus', 'modesw', 'gconnect', 'gsync', 'gkeep', 'gdrop',
+  'status', 'gstatus', 'lstatus', 'gconnect', 'gsync', 'gkeep', 'gdrop',
   'sideBtn', 'barBtn', 'bgmBtn', 'adminBtn', 'bgm-drop', 'bgm', 'chat', 'scene',
   'log', 'listen-line', 'send', 'cmdpop', 'input', 'speech-backend', 'speech-mic',
   'wake', 'listen', 'request-relation', 'request-cancel', 'sendBtn', 'cal',

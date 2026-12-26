@@ -37,21 +37,6 @@ def test_the_real_targets_still_work():
             assert "/remember" in sb.chat("記憶の仕組みはどうなってるの？")["reply"]
 
 
-def test_talk_mode_leaves_non_operation_replies_to_the_conversation():
-    with Sandbox(copy_real=False, mode="talk") as sb:
-        db.add_task("合成の資料")
-        for text, fixed in (("もう始めてるよ", "ボクも集中する"), ("資料は自分で直すね", "自分で進める"),
-                            ("勝手に話題を変更しないでほしい", "改修のタスク")):
-            with model() as chat:
-                r = sb.chat(text)
-            assert fixed not in r["reply"] and chat.called, (text, r)
-        # An explicit wish for the future is still taken as one: answered honestly, without an offer
-        # in 雑談モード (#112, #114).
-        with patch.object(llm, "chat", side_effect=AssertionError("no model")):
-            r = sb.chat("これからは勝手に話題を変更しないでほしい")
-        assert brain.NO_PROMISE_NOTE in r["reply"] and "改修のタスク" not in r["reply"] and not r["choices"], r
-
-
 def test_the_same_fixed_reply_is_not_given_twice_in_a_row():
     with Sandbox(copy_real=False) as sb:
         first = sb.chat("記憶の仕組みはどうなってるの？")["reply"]

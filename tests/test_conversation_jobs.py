@@ -270,7 +270,7 @@ from markers import needs_llm
 
 @needs_llm
 def test_real_model_uses_correction_after_inflight_router_is_invalidated():
-    with Sandbox(copy_real=False, mode="talk") as sb:
+    with Sandbox(copy_real=False) as sb:
         entered, release = threading.Event(), threading.Event()
         original = brain._route_once
         def route(cfg, text, today, history, feedback):

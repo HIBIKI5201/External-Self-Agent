@@ -17,20 +17,20 @@ def select(sb, offer, value='accept'):
     return brain.chat('選択', sb.cfg, selection={'offer_id': offer['id'], 'value': value})
 
 
-def test_mode_offer_requires_approval_cancel_and_repeated_selection_are_safe():
+WISH = '曖昧なら質問してからタスクにしてほしい'
+
+
+def test_an_offer_requires_approval_cancel_and_repeated_selection_are_safe():
     with Sandbox(copy_real=False) as sb, patch.object(brain.llm, 'chat', side_effect=AssertionError('No model needed')):
-        r = sb.chat('雑談したい')
-        offer = r['choices']
-        assert db.get_setting('chat_mode') == 'work' and offer['message_id']
+        offer = sb.chat(WISH)['choices']
+        assert offer['message_id'] and not db.list_tasks()
         select(sb, offer, 'cancel')
-        assert db.get_setting('chat_mode') == 'work' and choices.public() is None
-        offer = sb.chat('雑談したい')['choices']
+        assert not db.list_tasks() and choices.public() is None
+        offer = sb.chat(WISH)['choices']
         r = select(sb, offer)
-        assert db.get_setting('chat_mode') == 'talk' and r['choices']
-        new_offer = choices.public()
+        assert r['events'] and len(db.list_tasks()) == 1
         r = select(sb, offer)
-        assert '何も変更していない' in r['reply'] and choices.public() == new_offer
-        assert not db.list_tasks()
+        assert '何も変更していない' in r['reply'] and len(db.list_tasks()) == 1
 
 
 def test_topic_selection_and_free_text_never_execute_old_offers():
@@ -38,36 +38,26 @@ def test_topic_selection_and_free_text_never_execute_old_offers():
         offer = sb.chat('話題を選びたい')['choices']
         r = select(sb, offer, 'daily')
         assert '一日' in r['reply'] and not r['events'] and not db.list_tasks()
-        offer = sb.chat('雑談したい')['choices']
-        # A free-text instruction supersedes that offer; manual switching is still supported.
-        sb.chat('作業モードにして')
+        offer = sb.chat(WISH)['choices']
+        # A free-text instruction supersedes that offer.
+        sb.chat('話題を選びたい')
         r = select(sb, offer)
-        assert db.get_setting('chat_mode') == 'work' and '何も変更していない' in r['reply']
-        assert choices.public() is None
-        with patch.object(brain.llm, 'chat', side_effect=['{"intent":"chat","focus":"","actions":[]}', '好きな話を続けよう。']):
-            sb.chat('雑談モードって何？')
-        assert db.get_setting('chat_mode') == 'work'
-        with patch.object(brain.llm, 'chat', side_effect=['{"intent":"chat","focus":"","actions":[]}', '何を話そうか。']):
-            r = sb.chat('別の話をしよう')
-        assert r['choices'] and db.get_setting('chat_mode') == 'work'
-        select(sb, r['choices'])
-        assert db.get_setting('chat_mode') == 'talk'
+        assert '何も変更していない' in r['reply'] and not db.list_tasks()
 
 
 def test_short_ack_requires_one_current_offer_and_rejects_extra_conditions():
     with Sandbox(copy_real=False) as sb, patch.object(brain.llm, 'chat', side_effect=AssertionError('No model needed')):
-        sb.chat('雑談したい')
+        sb.chat(WISH)
         sb.chat('うん')
-        assert db.get_setting('chat_mode') == 'talk'
-        sb.chat('作業に戻りたい')
+        assert len(db.list_tasks()) == 1
+        sb.chat('返事は質問してから短くしてほしい')
         sb.chat('やめて')
-        assert db.get_setting('chat_mode') == 'talk'
-        sb.chat('うん')
-        assert db.get_setting('chat_mode') == 'talk'
-        sb.chat('作業に戻りたい')
+        sb.chat('うん')  # the offer was declined: nothing is left to approve
+        assert len(db.list_tasks()) == 1
+        sb.chat(WISH)
         # Added conditions are not treated as an unconditional approval.
-        assert choices.before('うん、でも今は切り替えないで') is None
-        assert choices.public() is None and db.get_setting('chat_mode') == 'talk'
+        assert choices.before('うん、でも今は登録しないで') is None
+        assert len(db.list_tasks()) == 1
 
 
 def test_feature_offer_consumed_once_across_concurrent_requests():
@@ -98,7 +88,7 @@ def test_focus_offer_and_invalid_or_changed_targets():
         offer = choices.public()
         db.update_task(task['id'], status='done')
         assert not select(sb, offer)['ui']
-        offer = sb.chat('雑談したい')['choices']
+        offer = sb.chat('話題を選びたい')['choices']
         before = db.list_tasks(include_done=True)
         for selection in [{'offer_id': offer['id'], 'value': 'delete'}, {'offer_id': 1, 'value': 'accept'}, []]:
             try:
@@ -106,7 +96,7 @@ def test_focus_offer_and_invalid_or_changed_targets():
                 raise AssertionError('invalid selection accepted')
             except ValueError:
                 pass
-        assert db.get_setting('chat_mode') == 'work' and db.list_tasks(include_done=True) == before
+        assert db.list_tasks(include_done=True) == before
 
 
 def test_skill_proposal_and_manual_skill_clear_stale_offer():
@@ -126,7 +116,8 @@ def test_skill_proposal_and_manual_skill_clear_stale_offer():
 def test_http_replay_preserves_choice_and_rejects_changed_choice_with_same_id():
     import server
     with Sandbox(copy_real=False) as sb, patch.object(server, 'CFG', sb.cfg), patch.object(server.gsync, 'request'):
-        offer = sb.chat('雑談したい')['choices']
+        with patch.object(brain.llm, 'chat', side_effect=AssertionError('No model needed')):
+            offer = sb.chat(WISH)['choices']
         app = server.Server(('127.0.0.1', 0), server.Handler)
         thread = threading.Thread(target=app.serve_forever, daemon=True)
         thread.start()
@@ -136,18 +127,18 @@ def test_http_replay_preserves_choice_and_rejects_changed_choice_with_same_id():
             with urllib.request.urlopen(req) as response:
                 return json.load(response)
         try:
-            body = {'text': '切り替える', 'requestId': '1'*32, 'choice': {'offer_id': offer['id'], 'value': 'accept'}}
+            body = {'text': 'タスクに登録する', 'requestId': '1'*32, 'choice': {'offer_id': offer['id'], 'value': 'accept'}}
             first = send(body)
             assert send(body) == first
-            assert db.get_setting('chat_mode') == 'talk'
+            assert len(db.list_tasks()) == 1
             with db.connect() as con:
-                assert con.execute("SELECT COUNT(*) FROM messages WHERE role = 'user' AND content = '切り替える'").fetchone()[0] == 1
+                assert con.execute("SELECT COUNT(*) FROM messages WHERE role = 'user' AND content = 'タスクに登録する'").fetchone()[0] == 1
             body['choice']['value'] = 'cancel'
             try:
                 send(body)
                 raise AssertionError('changed choice reused a request ID')
             except urllib.error.HTTPError as e:
                 assert e.code == 409
-            assert db.get_setting('chat_mode') == 'talk'
+            assert len(db.list_tasks()) == 1
         finally:
             app.shutdown(); app.server_close(); thread.join(timeout=2)
