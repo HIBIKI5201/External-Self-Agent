@@ -648,6 +648,14 @@ _FORGET_RE = re.compile(r"忘れて|後回し|今はいい|いったん置|一�
 # A report that work has started, as a whole sentence: not 「やってるような感じ」 (#113).
 _ACK_RE = re.compile(r"(?:もう(?:動いて|始めて|やって|始まって)(?:る|います)?|始めた|やってる|動いてる)"
                      r"(?:よ|ね|から|ところ)*[。！!〜ー\s]*$")
+# With no 雑談モード any more (#391), the work-only corrections look at what the message is about (#396).
+_TASKISH_RE = re.compile(r"タスク|やること|ToDo|TODO|todo|締め?切|期限|進捗|作業|仕事|課題|宿題|レポート|資料|勉強|"
+                         r"予定|残り|優先|プロジェクト|ポモドーロ|集中|実装|コード|開発")
+_PLAY_RE = re.compile(r"ゲーム|遊ん|遊び|アニメ|動画|配信|漫画|マンガ|映画|ドラマ|YouTube|ユーチューブ|音楽|曲|"
+                      r"ご飯|ごはん|風呂|休憩|散歩|昼寝|料理|買い物|飲み|お茶|おやつ|筋トレ|ランニング|Warframe")
+# 「Claude に任せて」「直しておいて」: only a message that asks for work to be done is handed off (#396).
+_HAND_OFF_RE = re.compile(r"Claude|クロード|引き継|任せ|頼む|頼みたい|お願い|やっておいて|やって(?:ほしい|欲しい|ください)|"
+                              r"直して|直したい|修正して|修正したい|実装して|実装したい|調べて|調べたい|調査して|書いて|作って|対応して")
 _MEMORY_ASK_RE = re.compile(r"[？?]|どう(?:なって|やって|すれば|したら)|教えて|できる|仕組みは|して(?:ほしい|ください|おいて|ね)?[。！!\s]*$")
 
 
@@ -862,8 +870,11 @@ def _route_once(cfg, text, today, history, feedback):
     if intent == "add" and not _ADD_HINT_RE.search(text):
         intent = "chat"  # "〜して" requests aimed at Es itself are not new tasks
     if intent in ("advise", "chat") and _SUMMARY_RE.search(text) and not _ACTION_HINT_RE.search(said) \
-            and not _TOPIC_RE.search(text):  # 「今の話題を一文でまとめて」 is about the conversation (#68)
+            and not _TOPIC_RE.search(text) and _TASKISH_RE.search(text):
+        # 「今の話題を一文でまとめて」「今日の授業をまとめて」 are about the talk, not the task list (#68, #396)
         intent = "summary"
+    if intent == "delegate" and not _HAND_OFF_RE.search(text):
+        intent = "chat"  # 「バグってたけど自分で直した」 is a report, not a hand-off (#396)
     if intent not in ACTION_INTENTS:
         actions = []  # advice and chat never touch the task list
     return intent, (parsed.get("focus") or "").strip(), actions
@@ -2313,8 +2324,17 @@ def _fixed_guarded_write(t):
     return Fixed(guarded[0], "guarded", guarded[1]) if guarded else None
 
 
+def _work_started(text):
+    """「もう始めてるよ」「資料やってる」: a report of work, not 「ゲームやってるよ」 (#396)."""
+    m = _ACK_RE.search(text)
+    if not m or _ACTION_HINT_RE.search(text) or _PLAY_RE.search(text):
+        return False
+    what = re.sub(r"^(?:今|いま|もう|ちょうど|すでに|既に)[、,\s]*|(?:は|を|も)?(?:もう)?$", "", text[:m.start()].strip())
+    return not what or bool(_TASKISH_RE.search(what) or _named_tasks(text, db.list_tasks()))
+
+
 def _fixed_ack(t):
-    if _ACK_RE.search(t.text) and not _ACTION_HINT_RE.search(t.text):
+    if _work_started(t.text):
         return Fixed("了解、じゃあボクも集中するね。終わったら教えて。", "ack")
     return None
 

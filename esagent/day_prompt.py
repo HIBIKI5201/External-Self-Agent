@@ -89,13 +89,13 @@ def _chatting(now=None):
     return ((now or dt.datetime.now()) - at).total_seconds() < CHAT_QUIET_SECONDS
 
 
-def quiet_reason(cfg, idle):
+def quiet_reason(cfg, idle, now=None):
     """Why nothing may be offered now, or None."""
     if idle >= AWAY_SECONDS:
         return "away"
     if pomodoro.state(cfg)["mode"] == "focus":
         return "focus"
-    if _chatting():
+    if _chatting(now):
         return "talk"
     if conversation_state.lock.locked():
         return "busy"
@@ -115,7 +115,7 @@ def due(cfg, now=None, idle=None):
     kinds = [k for k in kinds if in_window(k, now, bedtime)]
     if not kinds:
         return None
-    if quiet_reason(cfg, care.idle_seconds() if idle is None else idle):
+    if quiet_reason(cfg, care.idle_seconds() if idle is None else idle, now):
         return None
     return kinds[0]
 
