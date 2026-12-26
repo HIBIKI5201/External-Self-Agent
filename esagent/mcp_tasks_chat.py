@@ -21,6 +21,8 @@ _DONE_RE = re.compile(r"(?<!未)完了(?!に)|終わった|done", re.I)
 _OPEN_RE = re.compile(r"未完了|残り|残って|終わってない")
 # Where the task came from, said outright (not just the letters MCP, which a project name may share).
 _SOURCE_RE = re.compile(r"登録|経由|から入|Es\s*の\s*(?:MCP|ＭＣＰ)|エスの\s*(?:MCP|ＭＣＰ)", re.I)
+# An answer that picks the source: 「Es の MCP に登録された方」「登録元の方」, not 「ユーザー登録の方法は？」.
+_ANSWER_SOURCE_RE = re.compile(r"(?:MCP|ＭＣＰ|Es|エス)[^。？?]*(?:登録|経由)|登録(?:された|元|したもの)|経由(?:の|で)", re.I)
 _POLITE = r"(?:の方|のほう)?(?:で)?(?:お願い(?:します|いたします)?|いいです|いいよ|頼む)?[。！!]?$"
 _PICK_SOURCE_RE = re.compile(r"^(?:前者|最初|1つ目|一つ目|1番|MCP|ＭＣＰ)" + _POLITE, re.I)
 _PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)" + _POLITE + r"|プロジェクトの(?:方|ほう)")
@@ -117,7 +119,7 @@ def _answer_pending(text):
     named = sorted((p for p in asked["projects"] if _names_project(text, p)), key=len, reverse=True)
     if named:
         return _project_listing(named[0], state)
-    if _SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
+    if _ANSWER_SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
         return listing(state)
     if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
         return _project_listing(asked["projects"][0], state)

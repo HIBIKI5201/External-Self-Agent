@@ -80,6 +80,8 @@ def test_the_chosen_target_carries_to_the_next_question_and_other_talk_ends_the_
         assert not db.get_setting(mcp_tasks_chat.PENDING)
         sb.chat("MCP のタスクは？")
         assert mcp_tasks_chat.answer("Claude の残りは？", []) is None
+        sb.chat("MCP のタスクは？")
+        assert mcp_tasks_chat.answer("ユーザー登録の方法は？", []) is None
         # /clear drops a question left waiting.
         sb.chat("MCP の進行中のタスクは？")
         db.clear_messages()
