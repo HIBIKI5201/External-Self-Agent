@@ -115,13 +115,13 @@ def _answer_pending(text):
         return None
     if _WRITE_RE.search(text) or len(text) > 30:
         return None
+    if _NEW_QUESTION_RE.search(text):
+        return None  # 「登録されたユーザーは何人？」「MCP連携のユーザーは何人？」 asks something else; an answer picks, it does not ask
     state = _state(text) if _said_state(text) else asked["state"]
     # A named project first (「MCP登録テストの方」 says 登録 too), the longest name that fits.
     named = sorted((p for p in asked["projects"] if _names_project(text, p)), key=len, reverse=True)
     if named:
         return _project_listing(named[0], state)
-    if _NEW_QUESTION_RE.search(text):
-        return None  # 「登録されたユーザーは何人？」 asks something else; an answer picks, it does not ask
     if _ANSWER_SOURCE_RE.search(text) or _PICK_SOURCE_RE.search(text):
         return listing(state)
     if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
