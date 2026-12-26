@@ -89,6 +89,8 @@ def test_the_chosen_target_carries_to_the_next_question_and_other_talk_ends_the_
         sb.chat("MCP のタスクは？")
         assert mcp_tasks_chat.answer("MCP連携の説明をして", []) is None
         sb.chat("MCP のタスクは？")
+        assert mcp_tasks_chat.answer("プロジェクトの方針を説明して", []) is None
+        sb.chat("MCP のタスクは？")
         assert mcp_tasks_chat.answer("MCP連携の完了したの", [])  # a pick with a state is still a pick
         # /clear drops a question left waiting.
         sb.chat("MCP の進行中のタスクは？")

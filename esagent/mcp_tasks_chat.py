@@ -26,7 +26,7 @@ _ANSWER_SOURCE_RE = re.compile(r"(?:MCP|ＭＣＰ|Es|エス)[^。？?]*(?:登録
 _NEW_QUESTION_RE = re.compile(r"[？?]|何|なに|誰|だれ|どう|いつ|どこ|方法|教えて|ある[？?]?$")
 _POLITE = r"(?:の方|のほう)?(?:で)?(?:お願い(?:します|いたします)?|いいです|いいよ|頼む)?[。！!]?$"
 _PICK_SOURCE_RE = re.compile(r"^(?:前者|最初|1つ目|一つ目|1番|MCP|ＭＣＰ)" + _POLITE, re.I)
-_PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)" + _POLITE + r"|プロジェクトの(?:方|ほう)")
+_PICK_PROJECT_RE = re.compile(r"^(?:後者|2つ目|二つ目|2番|プロジェクト)" + _POLITE)
 _NOT_TASKS_RE = re.compile(r"分|秒|時間|タイマー|ポモドーロ|休憩")  # 「残り何分？」 is the timer's
 _CONTINUE_RE = re.compile(r"^(?:じゃあ|では|なら|で)?[、,\s]*(?:それの|その中の|そのうち)?(?:進行中|着手中|完了|終わった|未完了|全部|残り)")
 PENDING = "pending_mcp_tasks"  # the question asked back, as JSON (SCRATCH: conversation_jobs; cleared by /clear)
@@ -136,7 +136,8 @@ def _answer_pending(text):
     found = _ANSWER_SOURCE_RE.search(text)
     if (found and _only_pick(text[:found.start()] + text[found.end():])) or _PICK_SOURCE_RE.search(text):
         return listing(state)
-    if _PICK_PROJECT_RE.search(text) and len(asked["projects"]) == 1:
+    picks_project = _PICK_PROJECT_RE.search(text) or ("プロジェクト" in text and _only_pick(text.replace("プロジェクト", "", 1)))
+    if picks_project and len(asked["projects"]) == 1:  # 「プロジェクトの方」, not 「プロジェクトの方針を説明して」
         return _project_listing(asked["projects"][0], state)
     return None  # talk moved on
 
