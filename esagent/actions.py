@@ -83,12 +83,15 @@ def _not_found(ref, candidates):
 
 
 def _task_list(project=None):
-    tasks = db.list_tasks(project=project)
+    tasks = db.list_tasks(project=project, children=True)
     if not tasks:
         return "未完了のタスクはありません。" if not project else f"「{project}」の未完了タスクはありません。"
+    # Groups in the project tree's order, a child named with its parent (「就活 / ES」, #397).
+    order = {p["id"]: (i, p["path"]) for i, p in enumerate(db.list_projects(include_stale=True, include_archived=True))}
+    tasks.sort(key=lambda t: order.get(t["project_id"], (-1, ""))[0])
     groups = {}
     for t in tasks:
-        groups.setdefault(t["project"] or "未分類", []).append(t)
+        groups.setdefault(order.get(t["project_id"], (0, t["project"]))[1] or "未分類", []).append(t)
     lines = []
     for name, ts in groups.items():
         lines.append(f"【{name}】")
@@ -99,6 +102,73 @@ def _task_list(project=None):
         if len(ts) > 15:
             lines.append(f"  …ほか {len(ts) - 15} 件")
     return "\n".join(lines)
+
+
+PROJECT_USAGE = ("使い方:\n"
+                 "/project — プロジェクトの一覧（子は親の下に字下げ）\n"
+                 "/project new 名前 [#親] — プロジェクトを作る（例: /project new ポートフォリオ #就活）\n"
+                 "/project parent 名前 #親 — 親を決める（#なし で外す）\n"
+                 "/project rename 今の名前 => 新しい名前 — 名前を変える\n"
+                 "/project archive 名前 ／ /project restore 名前 — 一覧から外す・戻す")
+
+
+def _project_row(name):
+    with db.connect() as con:
+        row = db.find_project(con, name.strip().lstrip("#"))
+    return dict(row) if row else None
+
+
+def _project_action(args, cfg):
+    """/project (#397): see and arrange the projects in code, without the model."""
+    import projects
+    verb, _, rest = args.partition(" ")
+    rest = rest.strip()
+    try:
+        if not verb or verb in ("list", "一覧"):
+            return projects.tree_text() + "\n\n" + PROJECT_USAGE.split("\n", 2)[2]
+        if verb in ("all", "全部"):
+            return projects.tree_text(include_archived=True)
+        if verb in ("new", "作る", "add"):
+            words = rest.split()
+            parent = next((w[1:] for w in words if w.startswith("#") and len(w) > 1), None)
+            name = " ".join(w for w in words if not (w.startswith("#") and len(w) > 1))
+            if not name:
+                return PROJECT_USAGE
+            p = projects.create(name, parent=parent)
+            return f"プロジェクト「{p['path']}」を作ったよ。"
+        if verb in ("parent", "親"):
+            words = rest.split()
+            parent = next((w[1:] for w in words if w.startswith("#") and len(w) > 1), None)
+            name = " ".join(w for w in words if not (w.startswith("#") and len(w) > 1))
+            if not name or parent is None:
+                return PROJECT_USAGE
+            row = _project_row(name)
+            if not row:
+                return f"プロジェクト「{name}」が見つからないよ。"
+            p = projects.update(row["id"], parent=parent, cfg=cfg)
+            return f"「{p['name']}」を「{p['parent']}」の下に入れたよ。" if p["parent"] else f"「{p['name']}」の親を外したよ。"
+        if verb in ("rename", "名前"):
+            old, sep, new = rest.partition("=>")
+            if not sep:
+                old, _, new = rest.rpartition(" ")
+            if not old.strip() or not new.strip():
+                return PROJECT_USAGE
+            row = _project_row(old)
+            if not row:
+                return f"プロジェクト「{old.strip()}」が見つからないよ。"
+            p = projects.update(row["id"], name=new, cfg=cfg)
+            return f"「{row['name']}」を「{p['name']}」に変えたよ。Google ToDo のリスト名も次の同期で変わるよ。"
+        if verb in ("archive", "restore", "しまう", "戻す"):
+            row = _project_row(rest) if rest else None
+            if not row:
+                return f"プロジェクト「{rest}」が見つからないよ。" if rest else PROJECT_USAGE
+            archive = verb in ("archive", "しまう")
+            p = projects.update(row["id"], archived=archive, cfg=cfg)
+            return f"「{p['name']}」をアーカイブしたよ（タスクと Google のリストは残っていて、/project restore {p['name']} で戻せるよ）。" \
+                if archive else f"「{p['name']}」を一覧に戻したよ。"
+    except ValueError as e:
+        return str(e)
+    return PROJECT_USAGE
 
 
 def run_action(action, args, cfg):
@@ -113,6 +183,8 @@ def run_action(action, args, cfg):
         reply = skills.help_text()
     elif name == "/tasks":
         reply = _task_list(args or None)
+    elif name == "/project":
+        reply = _project_action(args, cfg)
     elif name == "/summary":
         reply = brain._summary_reply(today)
     elif name == "/profile":

@@ -23,8 +23,10 @@ def described(names=None):
 
 
 def context_lines(names=None, width=200):
-    """'- 就活: …' lines for prompts; empty string when nothing is described."""
-    return "\n".join(f"- {p['name']}: {p['description'].strip()[:width]}" for p in described(names))
+    """'- 就活: …' lines for prompts; empty string when nothing is described. A child project
+    says its parent (「- ES（就活 の中）: …」, #397)."""
+    return "\n".join(f"- {p['name']}{'（' + p['parent'] + ' の中）' if p.get('parent') else ''}: "
+                     f"{p['description'].strip()[:width]}" for p in described(names))
 
 
 def _read_head(path):
@@ -65,9 +67,32 @@ def draft_description(cfg, project):
     return text[:400]
 
 
-def update(project_id, description=None, folder=None):
+def _check_folder(folder):
     if folder:
         folder = folder.strip().strip('"')
         if not os.path.isdir(folder):
             raise ValueError(f"フォルダが見つかりません: {folder}")
-    return db.update_project(project_id, description=description, folder=folder)
+    return folder
+
+
+def update(project_id, description=None, folder=None, name=None, parent=None, archived=None, cfg=None):
+    """A change from /admin or /project (#397): see db.update_project."""
+    return db.update_project(project_id, description=description, folder=_check_folder(folder), name=name,
+                             parent=parent, archived=archived, cfg=cfg)
+
+
+def create(name, parent=None, description="", folder=None):
+    """A project the user makes on /admin, in the task form or with /project new (#397)."""
+    return db.create_project(name, parent=parent, description=description, folder=_check_folder(folder))
+
+
+def tree_text(include_archived=False):
+    """The projects as an indented tree with their open task counts, for /project (#397)."""
+    rows = db.list_projects(include_archived=include_archived)
+    if not rows:
+        return "プロジェクトはまだありません。"
+    lines = []
+    for p in rows:
+        mark = "（アーカイブ）" if p.get("archived") else ""
+        lines.append(f"{'  ' * p['depth']}{'└ ' if p['depth'] else ''}{p['name']}{mark}  {p['open_tasks']}件")
+    return "\n".join(lines)

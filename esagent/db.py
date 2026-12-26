@@ -469,7 +469,18 @@ def _v11_task_logs(con):
     con.execute("CREATE INDEX IF NOT EXISTS task_logs_task ON task_logs(task_id, id)")
 
 
-VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source, _v10_input_daily, _v11_task_logs]
+def _v12_project_tree(con):
+    # Projects the user makes and arranges themselves (#397): a parent project (local only: Google
+    # ToDo lists have no hierarchy), archived ones kept out of the lists, and a rename waiting to
+    # reach the project's Google list title.
+    have = {r["name"] for r in con.execute("PRAGMA table_info(projects)")}
+    for column, kind in (("parent_id", "INTEGER"), ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                         ("gtitle_pending", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in have:
+            con.execute(f"ALTER TABLE projects ADD COLUMN {column} {kind}")
+
+
+VERSIONS = [_v1_baseline, _v2_chat_request_age, _v3_gtask_index, _v4_focus_log, _v5_reminders, _v6_agent_hub, _v7_resource_locks, _v8_llm_usage_events, _v9_task_source, _v10_input_daily, _v11_task_logs, _v12_project_tree]
 KEEP_DAYS = 7  # finished chat requests and conversation jobs are kept this long
 
 
@@ -652,33 +663,183 @@ def ensure_project(name, kind="general"):
         return True
 
 
-def update_project(project_id, description=None, folder=None):
-    """None leaves a field as it is; "" clears it."""
-    sets, args = [], []
-    if description is not None:
-        sets.append("description = ?"); args.append(description.strip())
-    if folder is not None:
-        sets.append("folder = ?"); args.append(folder.strip() or None)
+class ProjectError(ValueError):
+    """A project change the user asked for that cannot be made; the message says why (400 on the screen)."""
+
+
+# Names that mean "no project" (未分類) are never a project's name.
+NO_PROJECT_NAMES = {"未分類", "なし", "無し", "-"}
+PROJECT_NAME_MAX = 60
+
+
+def _clean_name(name):
+    name = re.sub(r"\s+", " ", (name or "")).strip().lstrip("#").strip()
+    if not name:
+        raise ProjectError("プロジェクトの名前が空です。")
+    if name in NO_PROJECT_NAMES:
+        raise ProjectError(f"「{name}」はプロジェクトなし（未分類）を表すので、名前にできません。")
+    if len(name) > PROJECT_NAME_MAX:
+        raise ProjectError(f"プロジェクトの名前は {PROJECT_NAME_MAX} 文字までです。")
+    return name
+
+
+def _same_name(con, name, except_id=None):
+    """A project whose name is the same as `name` (case, spaces and width ignored, #197)."""
+    key = _project_key(name)
+    return next((r for r in con.execute("SELECT * FROM projects").fetchall()
+                 if _project_key(r["name"]) == key and r["id"] != except_id), None)
+
+
+def _parent_for(con, parent, child_id=None):
+    """The parent row a name or id means, or None for no parent. A project cannot be its own
+    parent or a parent of one of its ancestors (a loop)."""
+    if parent in (None, "", 0) or (isinstance(parent, str) and parent.strip().lstrip("#") in NO_PROJECT_NAMES):
+        return None
+    if isinstance(parent, int) or (isinstance(parent, str) and parent.isdigit()):
+        row = con.execute("SELECT * FROM projects WHERE id = ?", (int(parent),)).fetchone()
+    else:
+        row = find_project(con, parent.strip().lstrip("#"))
+    if not row:
+        raise ProjectError(f"親にするプロジェクト「{parent}」が見つかりません。")
+    if child_id is not None:
+        seen, cur = set(), row
+        while cur is not None and cur["id"] not in seen:
+            if cur["id"] == child_id:
+                raise ProjectError(f"「{row['name']}」は自分自身か子孫なので、親にできません。")
+            seen.add(cur["id"])
+            cur = con.execute("SELECT * FROM projects WHERE id = ?", (cur["parent_id"],)).fetchone() \
+                if cur["parent_id"] else None
+    return row
+
+
+def create_project(name, parent=None, description="", folder=None):
+    """A project the user makes (#397). Refuses a name that an existing project already has
+    (find_project's way of comparing), so 「就活」 and 「就活 」 are never two projects."""
+    name = _clean_name(name)
     with connect() as con:
+        same = _same_name(con, name)
+        if same:
+            raise ProjectError(f"「{same['name']}」というプロジェクトがもうあります。")
+        p = _parent_for(con, parent)
+        cur = con.execute("INSERT INTO projects(name, kind, folder, description, parent_id) VALUES(?, 'general', ?, ?, ?)",
+                          (name, (folder or "").strip() or None, (description or "").strip(), p["id"] if p else None))
+        return get_project(cur.lastrowid, con)
+
+
+def _fixed_name(row, cfg):
+    """Why a project's name is not the user's to change, or "": config and the Unity scan make it
+    again under its old name at every start."""
+    if row["kind"] == "unity":
+        return "Unity のフォルダから自動で登録したプロジェクトなので、名前はフォルダ名のままです。"
+    if any(_project_key(p.get("name")) == _project_key(row["name"]) for p in (cfg or {}).get("extra_projects", [])):
+        return "config.json の extra_projects で決めているプロジェクトなので、名前はそちらで変えてください。"
+    return ""
+
+
+def update_project(project_id, description=None, folder=None, name=None, parent=None, archived=None, cfg=None):
+    """None leaves a field as it is; "" clears description, folder and parent.
+    A new name follows into the agent hub's records, and into the Google list title at the next sync."""
+    with connect() as con:
+        row = con.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise LookupError(f"project {project_id} not found")
+        sets, args = [], []
+        if description is not None:
+            sets.append("description = ?"); args.append(description.strip())
+        if folder is not None:
+            sets.append("folder = ?"); args.append(folder.strip() or None)
+        if name is not None and name.strip() != row["name"]:
+            new = _clean_name(name)
+            if new != row["name"]:
+                why = _fixed_name(row, cfg if cfg is not None else load_config())
+                if why:
+                    raise ProjectError(why)
+                same = _same_name(con, new, except_id=project_id)
+                if same:
+                    raise ProjectError(f"「{same['name']}」というプロジェクトがもうあります。")
+                sets += ["name = ?", "gtitle_pending = 1"]; args.append(new)
+                for table in ("agent_sessions", "agent_notices", "resource_locks"):
+                    con.execute(f"UPDATE {table} SET project = ? WHERE project = ?", (new, row["name"]))
+        if parent is not None:
+            p = _parent_for(con, parent, child_id=project_id)
+            sets.append("parent_id = ?"); args.append(p["id"] if p else None)
+        if archived is not None:
+            if archived:
+                left = con.execute("SELECT COUNT(*) FROM tasks WHERE project_id = ? AND status != 'done'",
+                                   (project_id,)).fetchone()[0]
+                if left:
+                    raise ProjectError(f"未完了のタスクが {left} 件あるので、アーカイブできません。")
+            sets.append("archived = ?"); args.append(int(bool(archived)))
         if sets:
             con.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id = ?", (*args, project_id))
-        row = con.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not row:
-        raise LookupError(f"project {project_id} not found")
-    return dict(row)
+        if archived:  # its children move up to its parent, so none is hidden under an archived one
+            con.execute("UPDATE projects SET parent_id = ? WHERE parent_id = ?", (row["parent_id"], project_id))
+        return get_project(project_id, con)
 
 
-def list_projects(include_stale=False):
-    """Every project, except stale scanned ones (see _stale) unless include_stale."""
-    with connect() as con:
-        rows = [dict(r) for r in con.execute(
-            "SELECT p.*, (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id) AS task_count "
-            "FROM projects p ORDER BY p.kind DESC, p.name")]
+def get_project(project_id, con=None):
+    """One project with its tree fields (see list_projects), archived or not; None if there is none."""
+    rows = list_projects(include_stale=True, include_archived=True, con=con)
+    return next((r for r in rows if r["id"] == project_id), None)
+
+
+def _tree_order(rows):
+    """Parents before their children, depth-first; a child whose parent is missing or left out is a root."""
+    ids = {r["id"] for r in rows}
+    kids = {}
     for r in rows:
-        stale = _stale(r)
-        r.pop("task_count")
-        r["_stale"] = stale
-    return [{k: v for k, v in r.items() if k != "_stale"} for r in rows if include_stale or not r["_stale"]]
+        kids.setdefault(r["parent_id"] if r["parent_id"] in ids else None, []).append(r)
+    out, seen = [], set()
+
+    def walk(parent, depth, path):
+        for r in kids.get(parent, []):
+            if r["id"] in seen:
+                continue
+            seen.add(r["id"])
+            r["depth"], r["path"] = depth, " / ".join(path + [r["name"]])
+            r["parent"] = path[-1] if path else None
+            out.append(r)
+            walk(r["id"], depth + 1, path + [r["name"]])
+    walk(None, 0, [])
+    for r in rows:  # a loop written by hand into the DB: still listed, as a root
+        if r["id"] not in seen:
+            r["depth"], r["path"], r["parent"] = 0, r["name"], None
+            out.append(r)
+    return out
+
+
+def list_projects(include_stale=False, include_archived=False, con=None):
+    """Every project, except stale scanned ones (see _stale) unless include_stale and archived ones
+    unless include_archived (#397). Parents come before their children (#397); each row has
+    `depth`, `parent` (its name) and `path` (「就活 / ES」) besides its columns, and `open_tasks`."""
+    if con is None:
+        with connect() as own:
+            return list_projects(include_stale, include_archived, own)
+    rows = [dict(r) for r in con.execute(
+        "SELECT p.*, (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id) AS all_tasks, "
+        "(SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status != 'done') AS open_tasks "
+        "FROM projects p ORDER BY p.kind DESC, p.name")]
+    keep = []
+    for r in rows:
+        all_tasks = r.pop("all_tasks")
+        if not include_stale and _stale({**r, "task_count": all_tasks}):
+            continue
+        if not include_archived and r.get("archived"):
+            continue
+        keep.append(r)
+    return _tree_order(keep)
+
+
+def project_family(con, project_id):
+    """The ids of a project and all its descendants (#397)."""
+    family, todo = [], [project_id]
+    while todo:
+        pid = todo.pop()
+        if pid in family:
+            continue
+        family.append(pid)
+        todo += [r["id"] for r in con.execute("SELECT id FROM projects WHERE parent_id = ?", (pid,))]
+    return family
 
 
 # 「EsAgentカテゴリー」「Warframeのリスト」: the words around a project name are not part of it.
@@ -736,7 +897,8 @@ def first_overdue(today):
     return row["title"] if row else ""
 
 
-def list_tasks(include_done=False, project=None):
+def list_tasks(include_done=False, project=None, children=False):
+    """children: a project's descendants' tasks too (「/tasks 就活」 also lists 「就活 / ES」, #397)."""
     where, args = [], []
     with connect() as con:
         if not include_done:
@@ -745,8 +907,9 @@ def list_tasks(include_done=False, project=None):
             p = find_project(con, project)
             if not p:
                 return []
-            where.append("t.project_id = ?")
-            args.append(p["id"])
+            ids = project_family(con, p["id"]) if children else [p["id"]]
+            where.append(f"t.project_id IN ({','.join('?' * len(ids))})")
+            args += ids
         sql = TASK_SELECT + (" WHERE " + " AND ".join(where) if where else "")
         sql += " ORDER BY CASE WHEN t.due IS NULL OR t.due = '' THEN 1 ELSE 0 END, t.due, t.id"
         return [dict(r) for r in con.execute(sql, args)]
@@ -782,6 +945,7 @@ def list_mcp_tasks(include_done=False, limit=30):
 def add_task(title, project=None, due=None, notes="", status="todo", read_only=False, source=None, source_ai=None):
     with connect() as con:
         p = find_project(con, project)
+        _unarchive(con, p)
         ts = now()
         src = str(source).strip()[:30] if source else None
         src_ai = str(source_ai).strip()[:30] if source_ai else None
@@ -852,6 +1016,7 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
         p = find_project(con, project)
         if p and p["id"] != task["project_id"]:
             sets.append("project_id = ?"); args.append(p["id"])
+            _unarchive(con, p)
     if notes is not None and notes.strip() != (task["notes"] or ""):
         sets.append("notes = ?"); args.append(notes.strip())
     if notes_append and notes_append.strip():
@@ -863,6 +1028,12 @@ def _update_task(con, task_id, title, status, due, project, notes_append, notes,
         sets.append("updated_at = ?"); args.append(dt.datetime.now().isoformat(timespec="microseconds"))
         con.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", (*args, task_id))
     return _task(con, task_id)
+
+
+def _unarchive(con, project):
+    """A task put into an archived project brings the project back to the lists (#397)."""
+    if project and project["archived"]:
+        con.execute("UPDATE projects SET archived = 0 WHERE id = ?", (project["id"],))
 
 
 # ---- task progress log ------------------------------------------------------

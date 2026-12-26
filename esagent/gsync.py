@@ -146,6 +146,19 @@ def _link_lists(lists, default_id):
     return mapping
 
 
+def _push_list_titles(lists):
+    """A project renamed here gives its Google list the new title (#397). Only a rename made here
+    (gtitle_pending) is sent: a list renamed in Google ToDo keeps its title there."""
+    titles = {L["id"]: L.get("title") for L in lists}
+    with db.connect() as con:
+        rows = [dict(r) for r in con.execute("SELECT id, name, glist_id FROM projects WHERE gtitle_pending = 1")]
+    for p in rows:
+        if p["glist_id"] in titles and titles[p["glist_id"]] != p["name"]:
+            _req("PATCH", f"/users/@me/lists/{p['glist_id']}", body={"title": p["name"]})
+        with db.connect() as con:  # a project with no list yet gets one under its new name
+            con.execute("UPDATE projects SET gtitle_pending = 0 WHERE id = ? AND name = ?", (p["id"], p["name"]))
+
+
 def _list_for(project_id, project_list, default_id):
     """Google list for a project, creating it the first time the project has a task."""
     if project_id is None:
@@ -334,6 +347,7 @@ def sync_once(full=None):
         _hold("account", "前回と別の Google アカウントに接続されています。ローカルのタスクはそのままです。"
                          "新しいアカウントに送り直すか、接続をやめるかを選んでください。")
     list_project = _link_lists(lists, default_id)
+    _push_list_titles(lists)
     project_list = {pid: lid for lid, pid in list_project.items() if pid is not None}
 
     seen = set()

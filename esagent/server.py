@@ -284,15 +284,31 @@ def _agent_release(body, session_id):
     return agent_hub.force_release(session_id)
 
 
-def _project_folder_changed(body):
-    """/admin: a project's description or folder. A new folder gets `.es-agent/` (#355)."""
-    result = projects.update(int(body["id"]), description=body.get("description"), folder=body.get("folder"))
-    if body.get("folder") and CFG.get("agent_hub_setup", True):
+def _project_folder_ready(result, folder):
+    """A new folder gets `.es-agent/` (#355)."""
+    if folder and result.get("folder") and CFG.get("agent_hub_setup", True):
         try:
             project_setup.setup(result["name"], result.get("folder"))
         except OSError as e:
             log.warning("es-agent setup failed for %s: %s", result["name"], e)
     return result
+
+
+def _project_folder_changed(body):
+    """/admin: a project's description, folder, name, parent or archive state (#397).
+    A key that is not in the body is left as it is."""
+    archived = body.get("archived")
+    result = projects.update(int(body["id"]), description=body.get("description"), folder=body.get("folder"),
+                             name=body.get("name"), parent=body.get("parent"),
+                             archived=None if archived is None else bool(archived), cfg=CFG)
+    return _project_folder_ready(result, body.get("folder"))
+
+
+def _project_create(body):
+    """/admin and the task form: a project the user makes (#397)."""
+    result = projects.create(str(body.get("name") or ""), parent=body.get("parent"),
+                             description=str(body.get("description") or ""), folder=body.get("folder"))
+    return _project_folder_ready(result, body.get("folder"))
 
 
 def _setup_projects():
@@ -397,7 +413,7 @@ GET = _table({
     "/api/admin/tables": Route(lambda q: {"tables": admin.tables(), "db": db.DB_PATH}),
     "/api/admin/table": Route(_admin_table),
     "/api/admin/config": Route(lambda q: {"fields": admin.config(CFG), "file": db.CONFIG_PATH}),
-    "/api/admin/projects": Route(lambda q: {"projects": db.list_projects()}),
+    "/api/admin/projects": Route(lambda q: {"projects": db.list_projects(include_archived=_arg(q, "archived") == "1")}),
     "/api/agents": Route(_agents),
     r"/api/tasks/(\d+)/logs": Route(lambda q, tid: _task_logs(int(tid))),
     "/api/mcp/tasks": Route(lambda q: {"tasks": db.list_mcp_tasks(include_done=_arg(q, "include_done", "") in ("1", "true", "yes"), limit=50)}),
@@ -697,7 +713,7 @@ def _bgm(body):  # remember a pasted BGM URL in config.json
 
 
 def _project_draft(body):
-    p = next((p for p in db.list_projects() if p["id"] == int(body["id"])), None)
+    p = db.get_project(int(body["id"]))
     if not p:
         raise NotFound("project not found")
     if body.get("folder") is not None:
@@ -814,6 +830,7 @@ POST = _table({
     "/api/media": Route(_media),
     "/api/bgm": Route(_bgm),
     "/api/admin/project": Route(_project_folder_changed, syncs=True),
+    "/api/admin/project/create": Route(_project_create, syncs=True),
     r"/api/agents/([A-Za-z0-9_.-]{1,80})/release": Route(_agent_release),
     "/api/resources/release": Route(lambda body: agent_hub.release_resource(
         str((body or {}).get("resource") or ""),
